@@ -116,7 +116,7 @@ default < scene < hardware < variant.
 | `forward` | `3e-5` | `2.6e-6` | `8.1e-6` | `6.9e-6` |
 | `forward.small` | `1.5e-4` | `4.7e-6` | `4.8e-5` | `5.1e-5` |
 | `*.log_scale` | `1e-4` | `4.8e-6` | `1.6e-5` | `1.7e-5` |
-| `gradient` | `1e-5` | `0` (Docker) / `2.9e-7` (x86 CI) | `1.5e-6` | `1.5e-6` |
+| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1.5e-6` | `1.5e-6` |
 
 FP16 activations (the variants in `tolerances.json` → `variants`):
 
@@ -125,7 +125,7 @@ FP16 activations (the variants in `tolerances.json` → `variants`):
 | `forward` | `2e-3` | `4.6e-4` | `1e-2` | `3.2e-3` |
 | `forward.small` | `4e-3` | `1.1e-3` | `8e-3` | `2.4e-3` |
 | `*.log_scale` | `5e-4` | `1.3e-4` | `5e-4` | `5.2e-5` |
-| `gradient` | `1e-5` | `0` | `1e-5` | `1.5e-6` |
+| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1e-5` | `1.5e-6` |
 
 **Trajectories.** Every run is reproducible, and the differences come only from the
 variant, the shader compiler and the CPU. Real GPUs round differently from lavapipe (fused
@@ -134,15 +134,15 @@ devices get the `hardware` limits.
 
 | Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 |
 | :--- | :--- | :--- | :--- | :--- |
-| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.086` mm | `0.5` mm | `0.179` mm |
-| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0014` mm | `0.5` mm | `0.239` mm |
+| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.085` mm | `0.5` mm | `0.179` mm |
+| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0016` mm | `0.5` mm | `0.239` mm |
 | `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.163` mm |
-| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00007` mm | `0.05` mm | `0.011` mm |
-| `late.centroid` | `40` mm | `9.9` / `9.0` mm | `40` mm | `12.8` mm |
-| `late.extent` | `80` mm | `22.7` / `54.5` mm | `100` mm | `47.6` mm |
-| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0014` | `0.004` | `0.00086` |
-| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.0119` | `0.05` | `0.045` |
-| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.079` / `1.401` | same | `1.078` / `1.406` |
+| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00006` mm | `0.05` mm | `0.011` mm |
+| `late.centroid` | `40` mm | `9.9` / `24.2` mm | `40` mm | `12.8` mm |
+| `late.extent` | `80` mm | `22.7` / `73.9` mm | `100` mm | `47.6` mm |
+| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0016` | `0.004` | `0.00086` |
+| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.045` | `0.05` | `0.045` |
+| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.081` / `1.401` | same | `1.078` / `1.406` |
 | `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` |
 
 The lavapipe goldens are recorded in Docker on arm64; the x86 CI column is the difference
@@ -150,7 +150,11 @@ from them on the GitHub runner (AMD EPYC, Mesa 26.2.4, LLVM 22). Most of it is C
 code generation, not the variant: on `cloth_two_layer`, whose layers start inside each
 other's contact range, every variant including the reference differs by `0.117` mm at
 frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are in
-`jelly_tet` and `cloth_capsule`, the two most chaotic scenes.
+`jelly_tet` and `cloth_capsule`, the two most chaotic scenes. The tightest margins are
+x86's `cloth_capsule` extent (`73.9` mm of `80`, from `webgpu-f32`, the reference variant
+itself) and the FP16-weight variants' `jelly_tet` strain (`0.045` of `0.05`, on x86 and the
+M1 alike). Both are stable: output is bit-identical from run to run on a given CPU, and the
+two runner CPUs CI has used (EPYC 7763 and 9V74) gave the same bits before this change.
 
 **`jelly_tet`'s mean strain** is the one late check whose limit is not a comfortable multiple
 of what the variants show. Its frame-20 checkpoint falls mid-bounce: the cube lands at
@@ -176,7 +180,8 @@ compiles for), and the simulation amplifies a difference of one ulp to centimetr
 Within one variant, runs are bit-reproducible. The gradient is summed in fixed point, and
 the self-contact broadphase finds the same pairs whatever the thread schedule
 ([`DETERMINISTIC_SCATTER.md`](DETERMINISTIC_SCATTER.md)). Multi-threaded lavapipe gives the
-same bits as one thread, and repeated runs on an Apple M1 give the same bits too. Before
+same bits as one thread, and repeated runs on an Apple M1 give the same bits too, as does
+GitHub's macOS runner (a virtual M1): its 36 outputs equal those of a local M1. Before
 that change, the gradient was summed with float atomics, and running the same backend twice
 on multi-threaded lavapipe gave positions that differed by up to `116` mm by frame 30.
 
@@ -329,8 +334,9 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   deterministic rebuild after an overflow is only tested by hand, on WebGPU
   (`tools/missed_contacts.mjs` with a small `--ppe` checks the kept pairs against the
   predicted prefix).
-- **Determinism on real GPUs on CI.** Repeated runs on an Apple M1 are bit-identical, but
-  CI's Metal job has no rerun or fingerprint check.
+- **Determinism on real GPUs on CI.** Repeated runs on an Apple M1 are bit-identical, and
+  CI's macOS runner gives the same bits as a local M1 (its fingerprints are recorded), but
+  CI's Metal job has no rerun or strict fingerprint check yet.
 - **CUDA, Unity, Godot and Unreal.** CUDA still sums the gradient with float atomics.
 - **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
   any real GPU.
