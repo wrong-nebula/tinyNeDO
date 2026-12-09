@@ -110,7 +110,7 @@ struct TinyNedoMetalSolver {
     uint32_t has_pin_targets = 0;
 
     // Pipelines
-    id<MTLComputePipelineState> pPrepare, pVertexGrad, pElasticGrad, pTetElastic;
+    id<MTLComputePipelineState> pPrepare, pVertexGrad, pElasticGrad, pTetElastic, pGradResolve;
     id<MTLComputePipelineState> pNedoReduce, pNedoEncode, pNedoRestrict, pNedoCoarse1;
     id<MTLComputePipelineState> pSuperClear, pSuperRestrict, pSuperHop1, pSuperHop2, pSuperProlong;
     id<MTLComputePipelineState> pNedoCoarse2, pNedoProlong, pNedoUpdateScalar, pNedoUpdateMMA, pNedoFinish;
@@ -123,6 +123,7 @@ struct TinyNedoMetalSolver {
     id<MTLBuffer> csrRowBuf, csrNbrBuf, clusterIdBuf, clusterInvBuf, coarseRowBuf, coarseNbrBuf;
     id<MTLBuffer> superIdBuf, superInvBuf, superRowBuf, superNbrBuf;
     id<MTLBuffer> posCurrBuf, velCurrBuf, inertialBuf, candidateBuf, predDispBuf;
+    id<MTLBuffer> gradAccBuf; // fixed-point scatter accumulator, 8 words per vertex
     id<MTLBuffer> gradBuf, rawGradBuf, lastGradBuf, lastUpdateBuf, logScaleBuf, updateOutBuf;
     id<MTLBuffer> reduceStatsBuf, h0Buf, vBuf, dirBuf, poolAccBuf, coarseAccBuf, coarseHBuf, coarseOutBuf;
     id<MTLBuffer> superAccBuf, superHBuf, superOutBuf;
@@ -206,6 +207,7 @@ TinyNedoMetalSolver* tinynedo_metal_create(
         s->pVertexGrad = makePipe(dev, lib, "vertex_grad_sdf");
         s->pElasticGrad = makePipe(dev, lib, "cloth_elastic_grad");
         s->pTetElastic = makePipe(dev, lib, "tet_elastic_grad");
+        s->pGradResolve = makePipe(dev, lib, "grad_resolve");
         s->pNedoReduce = makePipe(dev, lib, "nedo_reduce");
         s->pNedoEncode = makePipe(dev, lib, "nedo_encode");
         s->pNedoRestrict = makePipe(dev, lib, "nedo_restrict");
@@ -263,6 +265,7 @@ TinyNedoMetalSolver* tinynedo_metal_create(
         s->candidateBuf = makeBuf(dev, mesh->positions, size_t(N) * 16);
         s->predDispBuf = makeBuf(dev, nullptr, size_t(N) * 16);
         s->gradBuf = makeBuf(dev, nullptr, size_t(N) * 16);
+        s->gradAccBuf = makeBuf(dev, nullptr, size_t(N) * 32);
         s->rawGradBuf = makeBuf(dev, nullptr, size_t(N) * 16);
         s->lastGradBuf = makeBuf(dev, nullptr, size_t(N) * 16);
         s->lastUpdateBuf = makeBuf(dev, nullptr, size_t(N) * 16);
@@ -526,7 +529,8 @@ static void fillStepUniforms(TinyNedoMetalSolver* s, const TinyNedoMetalStepPara
     dat->sphere_pos[2] = p->sphere_pos[2];
 }
 
-// The physics gradient at `candidate`: inertia + gravity + colliders, cloth elasticity, tets.
+// The physics gradient at `candidate`: inertia + gravity + colliders, cloth elasticity, tets
+// (the scatters in fixed point, then grad_resolve).
 static void encodePhysicsGradient(TinyNedoMetalSolver* s, id<MTLComputeCommandEncoder> enc) {
     uint32_t wgV = (s->num_verts + 63u) / 64u;
     uint32_t wgEl = ((s->num_faces > s->num_hinges ? s->num_faces : s->num_hinges) + 63u) / 64u;
@@ -539,6 +543,7 @@ static void encodePhysicsGradient(TinyNedoMetalSolver* s, id<MTLComputeCommandEn
     [enc setBuffer:s->candidateBuf offset:0 atIndex:4];
     [enc setBuffer:s->gradBuf offset:0 atIndex:5];
     [enc setBuffer:s->capBuf offset:0 atIndex:6];
+    [enc setBuffer:s->gradAccBuf offset:0 atIndex:7];
     dispatch1D(enc, s->pVertexGrad, wgV);
 
     if (s->num_faces > 0 || s->num_hinges > 0) {
@@ -550,7 +555,7 @@ static void encodePhysicsGradient(TinyNedoMetalSolver* s, id<MTLComputeCommandEn
         [enc setBuffer:s->hingeWBuf offset:0 atIndex:5];
         [enc setBuffer:s->velCurrBuf offset:0 atIndex:6];
         [enc setBuffer:s->candidateBuf offset:0 atIndex:7];
-        [enc setBuffer:s->gradBuf offset:0 atIndex:8];
+        [enc setBuffer:s->gradAccBuf offset:0 atIndex:8];
         dispatch1D(enc, s->pElasticGrad, wgEl);
     }
 
@@ -560,9 +565,15 @@ static void encodePhysicsGradient(TinyNedoMetalSolver* s, id<MTLComputeCommandEn
         [enc setBuffer:s->tetDmBuf offset:0 atIndex:2];
         [enc setBuffer:s->tetMatBuf offset:0 atIndex:3];
         [enc setBuffer:s->candidateBuf offset:0 atIndex:4];
-        [enc setBuffer:s->gradBuf offset:0 atIndex:5];
+        [enc setBuffer:s->gradAccBuf offset:0 atIndex:5];
         dispatch1D(enc, s->pTetElastic, wgT);
     }
+
+    // The scatters above add into the fixed-point accumulator; this adds it to the vertex terms.
+    [enc setBuffer:s->simBuf offset:0 atIndex:0];
+    [enc setBuffer:s->gradBuf offset:0 atIndex:5];
+    [enc setBuffer:s->gradAccBuf offset:0 atIndex:7];
+    dispatch1D(enc, s->pGradResolve, wgV);
 }
 
 void tinynedo_metal_eval_grad_only(
