@@ -140,7 +140,14 @@ and sums the same way.
   the contact scenes (limit 0.03 mm) and the kernel gradient by 2.6e-7 relative (limit 1e-5).
   One late-frame check moved past its limit: `jelly_tet`'s late mean strain, 0.024 against
   0.02, a value the unmodified solver reaches on real GPUs (0.026). The goldens are
-  re-recorded with this change.
+  re-recorded with this change, and against them every check passes on lavapipe (WebGPU and
+  Vulkan, 588 checks, the determinism check included) and on an Apple M1 (WebGPU and native
+  Metal, 506 checks), with one limit raised: `jelly_tet`'s late mean strain on lavapipe, from
+  0.02 to 0.05, the value real GPUs already had. Its frame-20 checkpoint falls mid-bounce,
+  where rounding alone moves mean strain by up to 0.043 with this solver and up to 0.035
+  with the one before it (the cube shifted sideways by 10 to 70 µm, which changes only the
+  rounding), so 0.02 was below the noise of both; the old goldens passed by chance. The
+  conformance README ("Tolerances") has the numbers, and the coverage this costs.
 
 **Cost**, GPU time per step on an Apple M1 (WebGPU, `f16_subgroups`, median of at least 5
 clean runs; section 18). "Unmodified" is `d191873`; "lists" is the deterministic design

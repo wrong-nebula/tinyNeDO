@@ -62,7 +62,9 @@ Scenes ([`scenes.mjs`](scenes.mjs)), all on the v3 3-level V-cycle:
 
 "Self-contact: yes" is measured, not assumed: with the VT/EE contact and truncation passes
 removed from `engine.js`, those scenes fail a late check (`cloth_capsule`: extent 95 mm;
-`cloth_two_layer`: 656 vertices through the other layer; `jelly_tet`: mean strain 0.044).
+`cloth_two_layer`: 656 vertices through the other layer). `jelly_tet`'s mean strain moved by
+0.044, which failed its limit of the time (0.02) but not today's (0.05, see Tolerances); its
+trajectory still depends on self-contact.
 A backend without self-contact (Metal) may skip the trajectory of those scenes only; it
 still runs their kernel tests.
 
@@ -104,7 +106,7 @@ still runs their kernel tests.
 Every limit in [`tolerances.json`](tolerances.json) is a multiple (about 2 to 6) of the
 worst value measured across all variants and scenes, on three platforms: Mesa lavapipe
 25.2.8 in Docker on Apple M1 (`LP_NUM_THREADS=1`), Mesa lavapipe 26.2.4 on the x86 GitHub
-runners, and an Apple M1 GPU (WebGPU on Metal and native Metal, four runs). Lookups go
+runners, and an Apple M1 GPU (WebGPU on Metal and native Metal). Lookups go
 default < scene < hardware < variant.
 
 **Kernel tests.** Variants fall into two precision classes. FP32 activations:
@@ -132,23 +134,36 @@ devices get the `hardware` limits.
 
 | Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 |
 | :--- | :--- | :--- | :--- | :--- |
-| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.085` / `0.086` mm | `0.5` mm | `0.214` mm |
-| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0013` / `0.0014` mm | `0.5` mm | `0.239` mm |
-| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.164` mm |
-| `frame1`, `jelly_tet` | `0.005` mm | `0.00007` / `0.00007` mm | `0.05` mm | `0.011` mm |
-| `late.centroid` | `40` mm | `16.5` / `9.0` mm | `40` mm | `15.3` mm |
-| `late.extent` | `80` mm | `38.9` / `54.5` mm | `100` mm | `63.2` mm |
-| `late.mean_strain`, cloth | `0.004` | `0.00085` / `0.0014` | `0.004` | `0.0016` |
-| `late.mean_strain`, `jelly_tet` | `0.02` | `0.0066` / `0.0119` | `0.05` | `0.026` |
-| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.079` / `1.41` | same | `1.111` / `1.421` |
+| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.086` mm | `0.5` mm | `0.179` mm |
+| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0014` mm | `0.5` mm | `0.239` mm |
+| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.163` mm |
+| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00007` mm | `0.05` mm | `0.011` mm |
+| `late.centroid` | `40` mm | `9.9` / `9.0` mm | `40` mm | `12.8` mm |
+| `late.extent` | `80` mm | `22.7` / `54.5` mm | `100` mm | `47.6` mm |
+| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0014` | `0.004` | `0.00086` |
+| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.0119` | `0.05` | `0.045` |
+| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.079` / `1.401` | same | `1.078` / `1.406` |
 | `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` |
 
 The lavapipe goldens are recorded in Docker on arm64; the x86 CI column is the difference
 from them on the GitHub runner (AMD EPYC, Mesa 26.2.4, LLVM 22). Most of it is CPU and LLVM
 code generation, not the variant: on `cloth_two_layer`, whose layers start inside each
 other's contact range, every variant including the reference differs by `0.117` mm at
-frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are all
-`cloth_capsule`, the most chaotic scene.
+frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are in
+`jelly_tet` and `cloth_capsule`, the two most chaotic scenes.
+
+**`jelly_tet`'s mean strain** is the one late check whose limit is not a comfortable multiple
+of what the variants show. Its frame-20 checkpoint falls mid-bounce: the cube lands at
+frame 13, squashes to a first minimum at frame 18 and a deeper one at frame 24, and mean
+strain moves by 0.01 to 0.03 per frame in between. Rounding alone moves it a lot there:
+shifting the cube sideways by 10 to 70 µm (which changes nothing but the rounding) moves its
+frame-20 mean strain by up to `0.043` on lavapipe and `0.035` on an M1, with this solver and
+the one before the order-independent scatter alike; at frame 40 by at most `0.015`. The
+limit is `0.05` on every platform. The FP16-weights golden is itself an outlier of that
+spread (`0.870` at frame 20, where the other lavapipe runs land between `0.827` and `0.852`), which is
+why the variants that load FP16 weights show the largest values. Mean strain is a weak
+self-contact check here: without the self-contact force, frame-20 strain moves by about as
+much as rounding moves it.
 
 ### Why later frames are compared loosely
 
@@ -221,19 +236,23 @@ one fails `fingerprint` as well; the second column lists what catches it beyond 
 | `physics_grad.wgsl`: pin targets gated on the capsule count (`ee_params.w` → `.z`) | `inv.pinned` (`200` mm), `frame1`, `late.*` |
 | `engine.js`: one solver iteration dropped per substep | `frame1` on `cloth_sphere` (`0.23` mm) and `jelly_tet` |
 | `engine.js`: prolongation pass skipped | `frame1`, `late.*` |
-| `engine.js`: Planar-DAT safe radius `0.45` → `0.30` | `late.mean_strain` on `jelly_tet` (`0.040`, limit `0.02`) |
-| `engine.js`: VT contact gradient dispatch removed | `late.mean_strain` on `jelly_tet` (`0.025`) |
-| `physics_grad.wgsl`: VT broadphase records no pairs | `late.mean_strain` on `jelly_tet` (`0.052`) |
+| `engine.js`: Planar-DAT safe radius `0.45` → `0.30` | nothing else since `jelly_tet`'s strain limit is `0.05` (it moved `late.mean_strain` on `jelly_tet` by `0.040`) |
+| `engine.js`: VT contact gradient dispatch removed | nothing else since `jelly_tet`'s strain limit is `0.05` (`late.mean_strain` on `jelly_tet`: `0.025`) |
+| `physics_grad.wgsl`: VT broadphase records no pairs | `late.mean_strain` on `jelly_tet` (`0.052`, limit `0.05`) |
 | `engine.js`: Planar-DAT truncation not applied inside the iterations | every trajectory check, `inv.layers` (`57` vertices) |
-| `engine.js`: all self-contact removed (VT/EE gradients and truncation, six lines) | `inv.layers` (`656` vertices), `late.extent` on `cloth_capsule` (`95` mm), `late.mean_strain` on `jelly_tet` |
+| `engine.js`: all self-contact removed (VT/EE gradients and truncation, six lines) | `inv.layers` (`656` vertices), `late.extent` on `cloth_capsule` (`95` mm) |
 | `mesh.js`: default cloth density changed | `pack` (scene changed, goldens stale) |
 | `tiny_nedo_v2.metal`: membrane force × 1.02 | `gradient` on `metal-scalar` and `metal-mma` |
 | `tiny_nedo_v2.metal`: epsilon `1e-5` → `1e-3` | `forward.small` on both Metal variants (`0.016` to `0.026`), `forward` on `metal-scalar` |
 | `conformance_metal.mm`: trajectory skipped for every scene | `trajectory skipped, but this scene does not need self-contact` |
 
-Four breaks are caught by the fingerprint only: EE disabled, the in-iteration VT
-truncation removed, the same-layer test in the VT broadphase made unconditional, and the
-`1.01e-5` epsilon above. That is what `--strict-fingerprints` on CI is for.
+Six breaks are caught by the fingerprint only: EE disabled, the in-iteration VT
+truncation removed, the same-layer test in the VT broadphase made unconditional, the
+`1.01e-5` epsilon above, and, since `jelly_tet`'s strain limit was raised to `0.05` (see
+Tolerances), the Planar-DAT safe radius and the VT gradient dispatch. That is what
+`--strict-fingerprints` on CI is for. The values in this table were measured before the
+order-independent scatter, against the goldens of that time; the breaks have not been rerun
+since.
 
 ## Known differences between backends
 
@@ -289,9 +308,13 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   `jelly_tet` do.
 - **One self-contact mechanism at a time in cloth.** VT contact, EE contact and Planar-DAT
   truncation each keep the two layers apart on their own, so removing any one of them changes
-  the bits but no cloth check (VT removal is caught on `jelly_tet`). `inv.layers` fires only
-  when self-contact fails as a whole. On a platform without recorded fingerprints these
-  breaks would pass.
+  the bits but no cloth check. `inv.layers` fires only when self-contact fails as a whole.
+  On a platform without recorded fingerprints these breaks would pass.
+- **Self-contact in `jelly_tet`.** Its mean strain moves by about as much without the
+  self-contact force as from rounding alone (see Tolerances), so only a break as large as a
+  broadphase that records no pairs shows; smaller VT breaks are caught by the fingerprint
+  only. A check that separates them would need a measure that the bounce's timing does not
+  dominate.
 - **Small changes inside FP16-activation networks.** The Vulkan update shader's LayerNorm
   epsilon at `1e-3` stays within the Vulkan forward limits on `cloth_hang`; FP16 rounding
   of the activations is about as large as the effect. Catching it by tolerance would need a

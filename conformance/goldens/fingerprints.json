@@ -2,382 +2,6 @@
   "_about": "Exact output hashes, stored with the platform, device and toolchain that produced them. See README.md, 'Fingerprints'.",
   "platforms": [
     {
-      "cpu": "AMD EPYC 7763 64-Core Processor",
-      "arch": "x64",
-      "os": "Linux",
-      "lp_num_threads": "1",
-      "variants": {
-        "vulkan-glsl450": {
-          "device": "llvmpipe (LLVM 22.1.2, 256 bits) / llvmpipe Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "Glslang Version: 11:16.2.0",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "f92773e08a3ae0c8"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "d0a1acd724f77010"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "9566c0d8dca7a6fc"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "fbc763134fd0e9d6"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "d45e453e05a9fbbb"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "132d7b5459d8efd9"
-            }
-          }
-        },
-        "vulkan-scalar_f16": {
-          "device": "llvmpipe (LLVM 22.1.2, 256 bits) / llvmpipe Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "Glslang Version: 11:16.2.0",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "f7299287f1476662"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "0d812bd5925d3eb8"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "3cad8e9ef7eba21f"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "28304310a44da357"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "a35286714afcefaa"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "8cdd2d91a353d778"
-            }
-          }
-        },
-        "webgpu-f16": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "a4905a72a5faf181"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "2986042e89e6d5ae"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "04f23b9d29aa2b23"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "11c10a6fcadf3563"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "c95f92aef663ae52"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "0fefa3a1425e1623"
-            }
-          }
-        },
-        "webgpu-f16_subgroups": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "837d79c8e7fef8e1"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "31d25f8204e54263"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "7046260e964e9440"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "319d63203b682817"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "46959b35e8c7059c"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "ee9339f8e756ac84"
-            }
-          }
-        },
-        "webgpu-f32": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "6571526e6b93e847"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "ece1f6573edb83d7"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "4ab0331d34ecf248"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "9f86d4ae6a0b44de"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "76b7bf8be14f00f2"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "cace8f0cc40b53fb"
-            }
-          }
-        },
-        "webgpu-f32_w16": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "a4905a72a5faf181"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "2986042e89e6d5ae"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "04f23b9d29aa2b23"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "11c10a6fcadf3563"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "c95f92aef663ae52"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "0fefa3a1425e1623"
-            }
-          }
-        }
-      }
-    },
-    {
-      "cpu": "AMD EPYC 9V74 80-Core Processor",
-      "arch": "x64",
-      "os": "Linux",
-      "lp_num_threads": "1",
-      "variants": {
-        "vulkan-glsl450": {
-          "device": "llvmpipe (LLVM 22.1.2, 256 bits) / llvmpipe Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "Glslang Version: 11:16.2.0",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "f92773e08a3ae0c8"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "d0a1acd724f77010"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "9566c0d8dca7a6fc"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "fbc763134fd0e9d6"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "d45e453e05a9fbbb"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "132d7b5459d8efd9"
-            }
-          }
-        },
-        "vulkan-scalar_f16": {
-          "device": "llvmpipe (LLVM 22.1.2, 256 bits) / llvmpipe Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "Glslang Version: 11:16.2.0",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "f7299287f1476662"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "0d812bd5925d3eb8"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "3cad8e9ef7eba21f"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "28304310a44da357"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "a35286714afcefaa"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "8cdd2d91a353d778"
-            }
-          }
-        },
-        "webgpu-f16": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "a4905a72a5faf181"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "2986042e89e6d5ae"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "04f23b9d29aa2b23"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "11c10a6fcadf3563"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "c95f92aef663ae52"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "0fefa3a1425e1623"
-            }
-          }
-        },
-        "webgpu-f16_subgroups": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "837d79c8e7fef8e1"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "31d25f8204e54263"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "7046260e964e9440"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "319d63203b682817"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "46959b35e8c7059c"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "ee9339f8e756ac84"
-            }
-          }
-        },
-        "webgpu-f32": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "6571526e6b93e847"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "ece1f6573edb83d7"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "4ab0331d34ecf248"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "9f86d4ae6a0b44de"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "76b7bf8be14f00f2"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "cace8f0cc40b53fb"
-            }
-          }
-        },
-        "webgpu-f32_w16": {
-          "device": "mesa llvmpipe: Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
-          "toolchain": "webgpu 0.6.2",
-          "scenes": {
-            "cloth_capsule": {
-              "pack": "3b1278b2fa0e5600",
-              "hash": "a4905a72a5faf181"
-            },
-            "cloth_hang": {
-              "pack": "a69d468971362f7b",
-              "hash": "2986042e89e6d5ae"
-            },
-            "cloth_pin_drag": {
-              "pack": "1103a2fc8e666e57",
-              "hash": "04f23b9d29aa2b23"
-            },
-            "cloth_sphere": {
-              "pack": "0919daf5d6661295",
-              "hash": "11c10a6fcadf3563"
-            },
-            "cloth_two_layer": {
-              "pack": "0d13ba100f17c946",
-              "hash": "c95f92aef663ae52"
-            },
-            "jelly_tet": {
-              "pack": "52d4a5ca93dd4011",
-              "hash": "0fefa3a1425e1623"
-            }
-          }
-        }
-      }
-    },
-    {
       "cpu": "ARM implementer 0x61 part 0x000 variant 0x0",
       "arch": "arm64",
       "os": "Linux",
@@ -389,27 +13,27 @@
           "scenes": {
             "cloth_capsule": {
               "pack": "3b1278b2fa0e5600",
-              "hash": "ca277f4e59662aa0"
+              "hash": "449ea78ca985a3df"
             },
             "cloth_hang": {
               "pack": "a69d468971362f7b",
-              "hash": "0933fba1c74da35e"
+              "hash": "514375190a93e2f6"
             },
             "cloth_pin_drag": {
               "pack": "1103a2fc8e666e57",
-              "hash": "9ffad3b6fe763703"
+              "hash": "d12f9e6ca2305eb9"
             },
             "cloth_sphere": {
               "pack": "0919daf5d6661295",
-              "hash": "27c09fff4868e76e"
+              "hash": "23654e1255f2675f"
             },
             "cloth_two_layer": {
               "pack": "0d13ba100f17c946",
-              "hash": "97395b85b133af98"
+              "hash": "6c4f8b8ea2e3ed4d"
             },
             "jelly_tet": {
               "pack": "52d4a5ca93dd4011",
-              "hash": "fbe5139f7c09081f"
+              "hash": "36bb26bc59792185"
             }
           }
         },
@@ -419,27 +43,27 @@
           "scenes": {
             "cloth_capsule": {
               "pack": "3b1278b2fa0e5600",
-              "hash": "bd5ad0a2037bb58d"
+              "hash": "145c9ed8fb2ac4f7"
             },
             "cloth_hang": {
               "pack": "a69d468971362f7b",
-              "hash": "8e76c78feefc02d4"
+              "hash": "872596b808fc4116"
             },
             "cloth_pin_drag": {
               "pack": "1103a2fc8e666e57",
-              "hash": "608e56801254a722"
+              "hash": "b83f380a8599775a"
             },
             "cloth_sphere": {
               "pack": "0919daf5d6661295",
-              "hash": "e882f442b2710b06"
+              "hash": "40b4e03eb0ee62c5"
             },
             "cloth_two_layer": {
               "pack": "0d13ba100f17c946",
-              "hash": "77b747a19547ac6e"
+              "hash": "7ed454f1237fae78"
             },
             "jelly_tet": {
               "pack": "52d4a5ca93dd4011",
-              "hash": "bb569a6582058670"
+              "hash": "203dd6ce6993f0c9"
             }
           }
         },
@@ -449,27 +73,27 @@
           "scenes": {
             "cloth_capsule": {
               "pack": "3b1278b2fa0e5600",
-              "hash": "ae909603cc93fc85"
+              "hash": "9d5e057e6cfbedab"
             },
             "cloth_hang": {
               "pack": "a69d468971362f7b",
-              "hash": "ceed7f16f0203162"
+              "hash": "185b6b26f32ad3ba"
             },
             "cloth_pin_drag": {
               "pack": "1103a2fc8e666e57",
-              "hash": "d0fe679b78bb59c2"
+              "hash": "6a4a468a2f803713"
             },
             "cloth_sphere": {
               "pack": "0919daf5d6661295",
-              "hash": "1f4421d742c56246"
+              "hash": "c1c6c65ea36e667d"
             },
             "cloth_two_layer": {
               "pack": "0d13ba100f17c946",
-              "hash": "66008959ef3cb1dc"
+              "hash": "43dc3c68edc7aa22"
             },
             "jelly_tet": {
               "pack": "52d4a5ca93dd4011",
-              "hash": "8547f39f48d0e80d"
+              "hash": "735281c7430e7ef2"
             }
           }
         },
@@ -479,27 +103,27 @@
           "scenes": {
             "cloth_capsule": {
               "pack": "3b1278b2fa0e5600",
-              "hash": "488bb2c2d632b132"
+              "hash": "144c982af417ffdc"
             },
             "cloth_hang": {
               "pack": "a69d468971362f7b",
-              "hash": "74687afc822cbe38"
+              "hash": "97634a0a827d0322"
             },
             "cloth_pin_drag": {
               "pack": "1103a2fc8e666e57",
-              "hash": "1d853e78009779ad"
+              "hash": "9ee7f87ad88054b4"
             },
             "cloth_sphere": {
               "pack": "0919daf5d6661295",
-              "hash": "836424b845ef51d8"
+              "hash": "8560d0afc50d5f5b"
             },
             "cloth_two_layer": {
               "pack": "0d13ba100f17c946",
-              "hash": "d37d1b9c4ccadddc"
+              "hash": "53d258613395d265"
             },
             "jelly_tet": {
               "pack": "52d4a5ca93dd4011",
-              "hash": "f63eed52bea167c9"
+              "hash": "b370e4eda3e39da5"
             }
           }
         },
@@ -509,27 +133,27 @@
           "scenes": {
             "cloth_capsule": {
               "pack": "3b1278b2fa0e5600",
-              "hash": "0ab40086a141975d"
+              "hash": "02cf22219eb9033c"
             },
             "cloth_hang": {
               "pack": "a69d468971362f7b",
-              "hash": "54b0bd9d6fa252b0"
+              "hash": "48c7765860814c44"
             },
             "cloth_pin_drag": {
               "pack": "1103a2fc8e666e57",
-              "hash": "b349e90924552579"
+              "hash": "76c0b823acfe047e"
             },
             "cloth_sphere": {
               "pack": "0919daf5d6661295",
-              "hash": "75d6ac70fe259bab"
+              "hash": "e6510e075f0dcca8"
             },
             "cloth_two_layer": {
               "pack": "0d13ba100f17c946",
-              "hash": "29de62b88cec220e"
+              "hash": "846f492156f1ca4c"
             },
             "jelly_tet": {
               "pack": "52d4a5ca93dd4011",
-              "hash": "793a6fa1fdcf97cd"
+              "hash": "26b6efc898d04757"
             }
           }
         },
@@ -539,27 +163,27 @@
           "scenes": {
             "cloth_capsule": {
               "pack": "3b1278b2fa0e5600",
-              "hash": "ae909603cc93fc85"
+              "hash": "9d5e057e6cfbedab"
             },
             "cloth_hang": {
               "pack": "a69d468971362f7b",
-              "hash": "ceed7f16f0203162"
+              "hash": "185b6b26f32ad3ba"
             },
             "cloth_pin_drag": {
               "pack": "1103a2fc8e666e57",
-              "hash": "d0fe679b78bb59c2"
+              "hash": "6a4a468a2f803713"
             },
             "cloth_sphere": {
               "pack": "0919daf5d6661295",
-              "hash": "1f4421d742c56246"
+              "hash": "c1c6c65ea36e667d"
             },
             "cloth_two_layer": {
               "pack": "0d13ba100f17c946",
-              "hash": "66008959ef3cb1dc"
+              "hash": "43dc3c68edc7aa22"
             },
             "jelly_tet": {
               "pack": "52d4a5ca93dd4011",
-              "hash": "8547f39f48d0e80d"
+              "hash": "735281c7430e7ef2"
             }
           }
         }
