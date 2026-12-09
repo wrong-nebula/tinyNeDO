@@ -125,9 +125,10 @@ FP16 activations (the variants in `tolerances.json` → `variants`):
 | `*.log_scale` | `5e-4` | `1.3e-4` | `5e-4` | `5.2e-5` |
 | `gradient` | `1e-5` | `0` | `1e-5` | `1.5e-6` |
 
-**Trajectories.** On lavapipe every run is reproducible, and the differences come only from
-the variant and the CPU. On a real GPU float atomics change the summation order from run to
-run, so results spread further; those devices get the `hardware` limits.
+**Trajectories.** Every run is reproducible, and the differences come only from the
+variant, the shader compiler and the CPU. Real GPUs round differently from lavapipe (fused
+multiply-adds, fast math on Metal), so their results spread further from the goldens; those
+devices get the `hardware` limits.
 
 | Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -151,17 +152,23 @@ frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are 
 
 ### Why later frames are compared loosely
 
-Per-vertex positions cannot be compared tightly beyond the first frame. The solver
-accumulates gradients with float atomics, so thread scheduling changes the rounding
-order, and the simulation amplifies that quickly. Running **the same backend twice**
-on multi-threaded lavapipe gives positions that agree to `0.0002` mm after frame 1 but
-differ by up to `24` mm (`cloth_hang`) and `116` mm (`cloth_sphere`) by frame 30.
-The physical behaviour is the same (centroid within `20` mm, mean strain within `0.02`),
-so later checkpoints compare those aggregates instead.
+Per-vertex positions cannot be compared tightly across variants beyond the first frame.
+The variants round differently (FP16 activations, shader compilers, the CPU that lavapipe
+compiles for), and the simulation amplifies a difference of one ulp to centimetres within
+30 frames. The physical behaviour is the same, so later checkpoints compare aggregates
+(centroid, extents, mean strain) instead.
 
-`run.sh` sets `LP_NUM_THREADS=1`, which makes lavapipe single-threaded and every
-variant bit-reproducible. That is what the `determinism` check and the fingerprints
-rely on. On a real GPU use `run.sh --no-determinism`.
+Within one variant, runs are bit-reproducible. The gradient is summed in fixed point, and
+the self-contact broadphase finds the same pairs whatever the thread schedule
+([`DETERMINISTIC_SCATTER.md`](DETERMINISTIC_SCATTER.md)). Multi-threaded lavapipe gives the
+same bits as one thread, and repeated runs on an Apple M1 give the same bits too. Before
+that change, the gradient was summed with float atomics, and running the same backend twice
+on multi-threaded lavapipe gave positions that differed by up to `116` mm by frame 30.
+
+`run.sh` sets `LP_NUM_THREADS=1` anyway: the thread count is part of the fingerprint key
+(below), and the fingerprints are recorded with one thread. The `determinism` check runs
+each variant twice. On a real GPU it should pass as well, but CI does not run it there yet;
+`run.sh --no-determinism` skips it.
 
 ### Fingerprints
 
@@ -234,7 +241,9 @@ Found while building the suite. All are inside the current tolerances, and all a
 candidates for the single-source shader work. Neither side is "fixed" here:
 
 - **Broadphase cadence.** `engine.js` rebuilds the contact pairs on iteration 0 and every
-  fourth iteration; the Vulkan backend rebuilds once per substep.
+  fourth iteration; the Vulkan backend rebuilds once per substep. Both use the same
+  broadphase (`physics_grad.wgsl`, section 4, and its port `broadphase_contact.comp`), so a
+  broadphase at the same positions finds the same pairs on both.
 - **Planar-DAT safe radius.** `engine.js` uses `0.45 * query_radius`; Vulkan uses
   `0.5 * 0.85 * query_radius` (= `0.425`).
 - **Activation precision.** Vulkan stores network activations as `float16_t`
@@ -293,6 +302,12 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   step's dispatch order (`step_sequence.js`) with `engine.js`, so the unit tests check those.
   But it builds contact pairs once per substep, where `engine.js` rebuilds them every 4
   iterations, and it uses a different Planar-DAT safe radius, so no scene runs its settings.
-- **CUDA, Unity, Godot and Unreal.**
+- **Pair-buffer overflow.** No conformance scene fills its pair buffers, so the
+  deterministic rebuild after an overflow is only tested by hand, on WebGPU
+  (`tools/missed_contacts.mjs` with a small `--ppe` checks the kept pairs against the
+  predicted prefix).
+- **Determinism on real GPUs on CI.** Repeated runs on an Apple M1 are bit-identical, but
+  CI's Metal job has no rerun or fingerprint check.
+- **CUDA, Unity, Godot and Unreal.** CUDA still sums the gradient with float atomics.
 - **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
   any real GPU.

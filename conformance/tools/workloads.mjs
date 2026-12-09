@@ -1,5 +1,5 @@
 /**
- * Application-size workloads for the scatter study (DETERMINISTIC_SCATTER.md, sections 9 and 13),
+ * Application-size workloads for the scatter study (DETERMINISTIC_SCATTER.md, section 4),
  * shared by bench_scatter.mjs and missed_contacts.mjs. Each has a mesh builder, step options
  * and default warm-up and measured frame counts. Descriptions are in bench_scatter.mjs.
  */

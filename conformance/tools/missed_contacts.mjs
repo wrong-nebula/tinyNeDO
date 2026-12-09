@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Contacts the broadphase misses (DETERMINISTIC_SCATTER.md, sections 13 and 14).
+ * Contacts the broadphase misses (DETERMINISTIC_SCATTER.md, sections 1 and 4).
  *
  *   node tools/missed_contacts.mjs [--scenes a,b] [--workloads stack27,tet16] [--frames n]
  *                                  [--every k] [--ppe n] [--out file.json]

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * GPU cost of one solver step, in total and per stage, for the order-independent scatter
- * study (DETERMINISTIC_SCATTER.md, section 9).
+ * study (DETERMINISTIC_SCATTER.md, section 4).
  *
  *   node tools/bench_scatter.mjs --workload sheet128 [--variant f16_subgroups] [--label name]
  *                                [--warmup n] [--frames n] [--profile-frames n] [--ppe n] [--out file.json]

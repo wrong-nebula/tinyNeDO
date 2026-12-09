@@ -123,8 +123,9 @@ jobs:
           make all
           xcrun -sdk macosx metal -c shaders/tiny_nedo_v2.metal -o "${RUNNER_TEMP}/tiny_nedo_v2.air"
 
-      # GPU output is not bit-reproducible here (float atomics), so there is no
-      # determinism or fingerprint check: only the tolerance checks against the goldens.
+      # No determinism or fingerprint check here, only the tolerance checks against the
+      # goldens: the runner's GPU and compiler are not a recorded platform, and runs on
+      # real GPUs have only been checked for bit-reproducibility by hand so far.
       - name: Conformance on Metal (native Metal + WebGPU on Metal vs goldens)
         run: |
           node conformance/pack_scenes.mjs

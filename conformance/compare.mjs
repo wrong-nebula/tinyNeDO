@@ -430,8 +430,9 @@ function main() {
 
   const tolFile = JSON.parse(readFileSync(args.tolerances, "utf8"));
   // Later entries win: default < scene < hardware default < hardware scene < variant.
-  // "hardware" applies to real GPUs: their float atomics make the summation order vary, so
-  // trajectories spread further than on a software rasteriser, where they are reproducible.
+  // "hardware" applies to real GPUs: their shader compilers round differently from lavapipe's
+  // (fused multiply-adds, fast math on Metal), and the simulation amplifies that, so
+  // trajectories spread further from the goldens than on a software rasteriser.
   const tolFor = (scene, variant, device) => {
     const hw = !SOFTWARE_DEVICE.test(device) ? tolFile.hardware ?? {} : {};
     return { ...tolFile.default, ...(tolFile.scenes?.[scene] ?? {}), ...(hw.default ?? {}), ...(hw.scenes?.[scene] ?? {}),

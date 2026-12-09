@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Penetration and layer crossings of the workloads (DETERMINISTIC_SCATTER.md, section 14).
+ * Penetration and layer crossings of the workloads (DETERMINISTIC_SCATTER.md, section 4).
  *
  *   node tools/penetration.mjs [--workloads stack27,stack48,tet16] [--frames 240] [--every 10]
  *                              [--variant f32|f16_subgroups] [--contact-k k] [--ppe n] [--out file.json]
