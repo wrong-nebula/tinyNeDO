@@ -157,6 +157,7 @@ jobs:
           node --check mesh_io.js
           node --check uniforms.js
           node --check step_sequence.js
+          node --check broadphase.js
           node --check engine.js
           node --check demo.js
           node --check packages/three/src/index.js
@@ -167,7 +168,7 @@ jobs:
       - name: Unit tests (uniform layouts vs WGSL structs, step sequence, .d.ts files vs JS)
         run: node --test "tests/*.test.mjs"
 
-      # dist/index.js bundles mesh.js, uniforms.js, step_sequence.js and engine.js, and dist/index.d.ts
+      # dist/index.js bundles mesh.js, uniforms.js, step_sequence.js, broadphase.js and engine.js, and dist/index.d.ts
       # is built from engine.d.ts, step_sequence.d.ts and src/index.d.ts; both must be rebuilt with them.
       - name: packages/three bundle is up to date
         run: |

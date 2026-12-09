@@ -17,7 +17,8 @@ import {
 } from "./mesh.js";
 import { loadMeshFile, normalizeMesh, packObstacleMeshBuffers } from "./mesh_io.js";
 import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
-import { HASH_TABLE_SIZE, MAX_VT_PAIRS, MAX_EE_PAIRS, encodeSubsteps } from "./step_sequence.js";
+import { encodeSubsteps } from "./step_sequence.js";
+import { Broadphase, createBroadphasePipelines } from "./broadphase.js";
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
@@ -899,32 +900,6 @@ class TinyNedoDemo {
     const mNorm = dev.createShaderModule({ label: "normals", code: this.shaders.normals });
     const mRend = dev.createShaderModule({ label: "render", code: this.shaders.render });
 
-    // Dedicated tiny shader builds indirect dispatch args for BOTH VT (offset 0) & EE (offset 16)
-    const mInd = dev.createShaderModule({
-      label: "build_indirect",
-      code: `
-        struct IndParams { max_vt: u32, max_ee: u32, _p0: u32, _p1: u32 };
-        @group(0) @binding(0) var<uniform> ip: IndParams;
-        @group(0) @binding(1) var<storage, read_write> pair_counts: array<atomic<u32>>;
-        @group(0) @binding(2) var<storage, read_write> indirect_args: array<u32>;
-        @compute @workgroup_size(1)
-        fn build_indirect_args() {
-          let vt_n = min(atomicLoad(&pair_counts[0]), ip.max_vt);
-          atomicStore(&pair_counts[0], vt_n);
-          indirect_args[0] = (vt_n + 63u) / 64u;
-          indirect_args[1] = 1u;
-          indirect_args[2] = 1u;
-          indirect_args[3] = 0u;
-          let ee_n = min(atomicLoad(&pair_counts[1]), ip.max_ee);
-          atomicStore(&pair_counts[1], ee_n);
-          indirect_args[4] = (ee_n + 63u) / 64u;
-          indirect_args[5] = 1u;
-          indirect_args[6] = 1u;
-          indirect_args[7] = 0u;
-        }
-      `,
-    });
-
     this._shaderModules = [
       ["physics_grad.wgsl", mPhys],
       ["tet_grad.wgsl", mTet],
@@ -939,7 +914,6 @@ class TinyNedoDemo {
       ["upsample_cage.wgsl", mUp],
       ["normals.wgsl", mNorm],
       ["render.wgsl", mRend],
-      ["build_indirect.wgsl", mInd],
     ];
 
     const cp = (module, entryPoint) =>
@@ -950,13 +924,8 @@ class TinyNedoDemo {
     this.pGradResolve = cp(mPhys, "grad_resolve");
     this.pElasticGrad = cp(mPhys, "cloth_elastic_grad");
     this.pTetElastic = cp(mTet, "tet_elastic_grad");
-    this.pHashClear = cp(mPhys, "hash_clear");
-    this.pHashClearEE = cp(mPhys, "hash_clear_ee");
-    this.pHashInsert = cp(mPhys, "hash_insert_faces");
-    this.pHashQuery = cp(mPhys, "hash_query_vt");
-    this.pHashInsertEE = cp(mPhys, "hash_insert_edges");
-    this.pHashQueryEE = cp(mPhys, "hash_query_ee");
-    this.pBuildIndirect = cp(mInd, "build_indirect_args");
+    // Self-contact broadphase (broadphase.js); its buffers are made per scene.
+    this.bpPipelines = createBroadphasePipelines(dev, mPhys);
     this.pVtContactGrad = cp(mPhys, "cloth_vt_contact_grad");
     this.pEeContactGrad = cp(mPhys, "cloth_ee_contact_grad");
 
@@ -1190,20 +1159,6 @@ class TinyNedoDemo {
     this.bakeUniformBuf = this._mkBuf(48, U);
     this.capSetBuf = this._mkBuf(1552, U);
     this.camUniformBuf = this._mkBuf(320, U);
-    this.hashHeadBuf = this._mkBuf(HASH_TABLE_SIZE * 4, S);
-    this.vtPairsBuf = this._mkBuf(MAX_VT_PAIRS * 8, S);
-    this.eePairsBuf = this._mkBuf(MAX_EE_PAIRS * 8, S);
-    this.pairCountsBuf = this._mkBuf(16, S);
-    this.indirectBuf = this._mkBuf(32, S | GPUBufferUsage.INDIRECT);
-    this.indUniformBuf = this._mkBuf(new Uint32Array([MAX_VT_PAIRS, MAX_EE_PAIRS, 0, 0]), U);
-    this.bgInd = dev.createBindGroup({
-      layout: this.pBuildIndirect.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.indUniformBuf } },
-        { binding: 1, resource: { buffer: this.pairCountsBuf } },
-        { binding: 2, resource: { buffer: this.indirectBuf } },
-      ],
-    });
     this.poolAccBuf = this._mkBuf(32 * 4, S);
   }
 
@@ -1344,7 +1299,14 @@ class TinyNedoDemo {
     this.ribbonDrawBuf = this._mkBuf(rd ? rd.ribbonDrawIds : new Uint32Array(3), GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
     this.pinTargetsCpu = new Float32Array(mesh.N * 4);
 
-    this.primNextBuf = this._mkBuf(Math.max(mesh.F, mesh.E, 1) * 4, S);
+    // Self-contact broadphase: hash grid and pair buffers sized for this mesh.
+    this.broadphase?.destroy();
+    this.broadphase = new Broadphase(this.device, this.bpPipelines,
+      { verts: mesh.N, faces: mesh.F, edges: mesh.E, faceIdx: mesh.faces, edgeIdx: mesh.edges, restPos: mesh.restPos });
+    this.vtPairsBuf = this.broadphase.vtPairs;
+    this.eePairsBuf = this.broadphase.eePairs;
+    this.pairCountsBuf = this.broadphase.pairCounts;
+    this.indirectBuf = this.broadphase.indirect;
     this.fracU32Buf = this._mkBuf(mesh.N * 4, S);
     this.stagingPosBuf = this.device.createBuffer({
       size: mesh.N * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
@@ -1375,42 +1337,15 @@ class TinyNedoDemo {
       layout, entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
 
+    this.broadphase.bind({
+      sim: this.simUniformBuf, faces: this.facesBuf, edges: this.edgesBuf, restPos: this.restPosBuf, candidate: this.candidateBuf,
+    });
     this.bgs = {
       prepare: [
         bgAuto(this.pPrepare, 0, [[0, this.simUniformBuf]]),
         bgAuto(this.pPrepare, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [5, this.updateOutBuf]]),
         bgAuto(this.pPrepare, 2, []),
         bgAuto(this.pPrepare, 3, [[0, this.capSetBuf], [1, this.pinTargetsBuf]]),
-      ],
-      hashClear: [
-        bgAuto(this.pHashClear, 0, [[0, this.simUniformBuf]]),
-        bgAuto(this.pHashClear, 1, []),
-        bgAuto(this.pHashClear, 2, [[0, this.hashHeadBuf], [3, this.pairCountsBuf]]),
-      ],
-      hashClearEE: [
-        bgAuto(this.pHashClearEE, 0, [[0, this.simUniformBuf]]),
-        bgAuto(this.pHashClearEE, 1, []),
-        bgAuto(this.pHashClearEE, 2, [[0, this.hashHeadBuf], [3, this.pairCountsBuf]]),
-      ],
-      hashInsert: [
-        bgAuto(this.pHashInsert, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
-        bgAuto(this.pHashInsert, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashInsert, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf]]),
-      ],
-      hashQuery: [
-        bgAuto(this.pHashQuery, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [7, this.restPosBuf]]),
-        bgAuto(this.pHashQuery, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashQuery, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf], [2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
-      ],
-      hashInsertEE: [
-        bgAuto(this.pHashInsertEE, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
-        bgAuto(this.pHashInsertEE, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashInsertEE, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf]]),
-      ],
-      hashQueryEE: [
-        bgAuto(this.pHashQueryEE, 0, [[0, this.simUniformBuf], [6, this.edgesBuf], [7, this.restPosBuf]]),
-        bgAuto(this.pHashQueryEE, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashQueryEE, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf], [3, this.pairCountsBuf], [4, this.eePairsBuf]]),
       ],
       vertexGrad: [
         bgAuto(this.pVertexGrad, 0, [[0, this.simUniformBuf], [7, this.restPosBuf]]),
@@ -1789,13 +1724,7 @@ class TinyNedoDemo {
     const b = this.bgs;
     return {
       prepare: [this.pPrepare, b.prepare],
-      hashClear: [this.pHashClear, b.hashClear],
-      hashInsert: [this.pHashInsert, b.hashInsert],
-      hashQuery: [this.pHashQuery, b.hashQuery],
-      hashClearEE: [this.pHashClearEE, b.hashClearEE],
-      hashInsertEE: [this.pHashInsertEE, b.hashInsertEE],
-      hashQueryEE: [this.pHashQueryEE, b.hashQueryEE],
-      buildIndirect: [this.pBuildIndirect, [this.bgInd]],
+      ...this.broadphase.stages,
       datInit: [this.pDatInit, b.datInit],
       datVtPred: [this.pDatVtTrunc, b.datVtTrunc],
       datEePred: [this.pDatEeTrunc, b.datEeTrunc],
@@ -1964,13 +1893,14 @@ class TinyNedoDemo {
     const windZ = (mesh.defaultWind?.[2] ?? 0) * gust + st.windSpeed * 0.25 * Math.cos(st.simTime * 1.7);
     const windDrag = Math.max(mesh.defaultWindDrag ?? 0, st.windSpeed > 0.05 ? 0.16 : 0.0);
 
+    const bpf = this.broadphase.simFields();
     const simArr = packUniforms(SIM_PARAMS, {
       num_verts: mesh.N, num_faces: mesh.F, num_hinges: mesh.H, num_edges: mesh.E,
       dt, gravity: 9.81, damping: mesh.damping, mu,
       bulk, stretch_slope: slope, contact_r: mesh.contactR, contact_k: mesh.contactK,
       friction: mesh.friction, friction_eps: 0.01, query_radius: queryRadius, curv_thresh: spinMode,
       pull_target: [st.pullTarget[0], st.pullTarget[1], st.pullTarget[2], st.pullActive ? 55.0 : 0.0],
-      pull_vertex: st.pullVertex, max_vt_pairs: MAX_VT_PAIRS, rest_excl_r2: mesh.restExclR2, hash_table_mask: HASH_TABLE_SIZE - 1,
+      pull_vertex: st.pullVertex, max_vt_pairs: bpf.max_vt_pairs, rest_excl_r2: mesh.restExclR2, hash_table_mask: bpf.hash_table_mask,
       sphere_pos: [sp.x, sp.y, sp.z, sp.r],
       sphere_vel: [sp.vx, sp.vy, sp.vz, mesh.sdfK],
       box_pos: [bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0],
@@ -1978,7 +1908,7 @@ class TinyNedoDemo {
       box_rot0: [bxR0[0], bxR0[1], bxR0[2], bx.vx],
       box_rot1: [bxR1[0], bxR1[1], bxR1[2], bx.vy],
       box_rot2: [bxR2[0], bxR2[1], bxR2[2], bx.vz],
-      ee_params: [MAX_EE_PAIRS, enableEE ? 1 : 0, 0, hasPinTargets ? 1 : 0],
+      ee_params: [bpf.max_ee_pairs, enableEE ? 1 : 0, 0, hasPinTargets ? 1 : 0],
       wind_vec: [windX, windY, windZ, windDrag],
       aniso_params: [1.0, 1.0, 0.35, 0.0],
     });
@@ -2084,7 +2014,8 @@ class TinyNedoDemo {
       encodeSubsteps(cpass, this.stepStages(), {
         verts: mesh.N, faces: mesh.F, hinges: mesh.H, edges: mesh.E, tets: mesh.T, clusters: mesh.C,
         supers: this.isV3 ? mesh.S2 : 0, substeps, iterations,
-        broadphaseEvery: 0, enableEE, indirect: this.indirectBuf,
+        broadphaseEvery: 0, buckets: this.broadphase.tableSize, enableEE, indirect: this.indirectBuf,
+        rebuildArgs: this.broadphase.rebuildArgs,
       }, {
         afterPredict: (run) => {
           if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);

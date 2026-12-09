@@ -87,12 +87,16 @@ struct CapsuleSet {
 // 8 u32 per vertex: lo.x, lo.y, lo.z, flags, hi.x, hi.y, hi.z, unused (see grad_fix_add)
 @group(1) @binding(6) var<storage, read_write> grad_acc: array<atomic<u32>>;
 
-// Group 2: Zero-readback self-contact broadphase (VT + EE)
-@group(2) @binding(0) var<storage, read_write> hash_head: array<atomic<u32>>;
-@group(2) @binding(1) var<storage, read_write> prim_next: array<u32>;
-@group(2) @binding(2) var<storage, read_write> vt_pairs: array<vec2<u32>>;
+// Group 2: Zero-readback self-contact broadphase (VT + EE, section 4). Each pair type has its
+// own bp_table, bp_cells, bp_elems, bp_rank and bp_q.
+@group(2) @binding(0) var<storage, read_write> bp_table: array<atomic<u32>>;    // bucket starts, counts, state
+@group(2) @binding(1) var<storage, read_write> bp_cells: array<vec4<u32>>;      // box records in bucket order
+@group(2) @binding(2) var<storage, read_write> vt_pairs: array<vec2<u32>>;      // [max_vt_pairs]
 @group(2) @binding(3) var<storage, read_write> pair_counts: array<atomic<u32>>; // [0]=vt, [1]=ee
 @group(2) @binding(4) var<storage, read_write> ee_pairs: array<vec2<u32>>;      // [max_ee_pairs]
+@group(2) @binding(5) var<storage, read_write> bp_elems: array<vec4<u32>>;      // box records in element order
+@group(2) @binding(6) var<storage, read_write> bp_rank: array<vec2<u32>>;       // place within the bucket, bucket
+@group(2) @binding(7) var<storage, read_write> bp_q: array<u32>;                // pairs per query, offsets
 
 // Group 3: Dynamic character capsules (uniform) + kinematic moving bone pins (read-only storage)
 @group(3) @binding(0) var<uniform> cap_set: CapsuleSet;
@@ -523,167 +527,378 @@ fn cloth_elastic_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// 4. Zero-Readback Spatial Hash Broadphase (VT + EE, Reuses hash_head!)
+// 4. Zero-Readback Spatial Hash Broadphase (VT + EE)
 // ============================================================================
-fn cell_hash(c: vec3<i32>, mask: u32) -> u32 {
+// Each broadphase builds, per pair type, a spatial hash over the inserted elements (faces for
+// VT, edges for EE), with every bucket's elements in one contiguous segment of bp_cells:
+//   bp_extent_*   each element's axis-aligned box (from the candidate positions) into
+//                 bp_elems, and the largest half-extent H over the elements (state word BP_H)
+//   bp_count_*    the element's cell (its box centre over the cell size), the bucket's
+//                 element count, and the element's place among them and its bucket (bp_rank)
+//   (scan)        broadphase.js turns the counts into the buckets' starts
+//   bp_scatter_*  the element's box record to bp_cells[start + rank]
+// The cell size is 1.01 * (query_radius + H). A query visits every cell that its own box,
+// widened by one cell size, touches. An element whose box comes within query_radius of the
+// query's box has its centre within query_radius + H of that box, so in a visited cell: no pair
+// within the radius is missed, however stretched the elements are. H is capped at BP_HLIM
+// (4 times the largest rest-pose half-extent, set by broadphase.js), so that one runaway element
+// cannot make every cell huge, and a query's window is at most 5 cells wide per axis
+// (bp_window). Beyond that limit pairs can be missed; bp_check counts the broadphases where H
+// exceeded it. Every element of a visited bucket is checked; there is no cap. A record keeps its
+// element's cell coordinates modulo 1024 (cell_key), and an element is taken only from that
+// cell: a bucket that two visited cells share does not report its elements twice. (The hash alone cannot tell the cells apart: it
+// maps (x, 1, -1) and (x, -1, 1) to the same value.)
+//
+// bp_rank comes from an atomicAdd, so the order of the elements within a bucket depends on
+// thread scheduling, and so does the order of the pairs in vt_pairs and ee_pairs. The set of
+// pairs does not. Everything that reads the pairs accumulates in an order-independent way
+// (the fixed-point gradient sums, atomicMin in planar_dat.wgsl), so the results do not depend
+// on the order either.
+//
+// Pairs are appended in batches of PAIR_BATCH, one atomicAdd per batch, and each query stores
+// how many pairs it found in bp_q. Which pairs fit into a full buffer would depend on the
+// schedule. So after a broadphase whose total exceeds the buffer, broadphase.js rebuilds the
+// pairs (dispatched indirectly, so nothing runs when the buffer did not fill): it scans the
+// counts into offsets, and bp_rebuild_* writes a query's pairs at its offset when all of them
+// fit. The queries keep their pairs in index order up to the first query that does not fit;
+// that query and every later one get none. The same pairs are dropped in every run.
+//
+// bp_table, per pair type: [0, T) the buckets' starts, [T, 2T) their element counts, then
+// BP_STATE_WORDS state words (T = hash_table_mask + 1). broadphase.js reads and writes the
+// state words too.
+const BP_H: u32 = 0u;      // largest element half-extent, f32 bits (atomicMax orders non-negative floats)
+const BP_KEPT: u32 = 1u;   // pairs the rebuild kept
+const BP_HLIM: u32 = 2u;   // H used for the cell size is at most this (f32 bits, set once by broadphase.js)
+const BP_RAN: u32 = 3u;    // 1 once this pair type's broadphase ran (bp_check counts and resets it)
+const BP_NONE: u32 = 0xffffffffu;
+const PAIR_BATCH: u32 = 8u;
+
+fn bp_state(k: u32) -> u32 {
+    return 2u * (sim.hash_table_mask + 1u) + k;
+}
+
+fn bp_cell_size() -> f32 {
+    let h = min(atomicLoad(&bp_table[bp_state(BP_H)]), atomicLoad(&bp_table[bp_state(BP_HLIM)]));
+    return max((sim.query_radius + bitcast<f32>(h)) * 1.01, 1.0e-4);
+}
+
+fn bp_cell(x: vec3<f32>, s: f32) -> vec3<i32> {
+    return vec3<i32>(floor(x / s));
+}
+
+fn cell_bucket(c: vec3<i32>) -> u32 {
     let h = (bitcast<u32>(c.x) * 73856093u) ^ (bitcast<u32>(c.y) * 19349663u) ^ (bitcast<u32>(c.z) * 83492791u);
-    return h & mask;
+    return h & sim.hash_table_mask;
+}
+
+// The cells a query visits beyond c0 on each axis, up to the cell c1 of its far corner. When no
+// element's half-extent exceeds the limit, a window is at most 5 cells wide and this changes
+// nothing; the clamp keeps every loop short and finite when it does, or when a position is far
+// out or not finite (the cell coordinates then saturate, and c1 - c0 may wrap).
+fn bp_window(c0: vec3<i32>, c1: vec3<i32>) -> vec3<i32> {
+    return clamp(c1 - c0, vec3<i32>(0), vec3<i32>(4));
+}
+
+// Distinct for any two cells less than 1024 cells apart on every axis (a query's window is at
+// most 5 cells wide).
+fn cell_key(c: vec3<i32>) -> u32 {
+    let u = bitcast<vec3<u32>>(c) & vec3<u32>(1023u);
+    return u.x | (u.y << 10u) | (u.z << 20u);
+}
+
+var<workgroup> wg_h: atomic<u32>;
+
+// Clears this pair type's bucket counts and H. The VT clear also zeroes both pair counts (the
+// EE count stays 0 when EE is off), the EE clear only the EE count.
+fn bp_clear_table(i: u32) {
+    let t = sim.hash_table_mask + 1u;
+    if (i < t) {
+        atomicStore(&bp_table[t + i], 0u);
+    }
+    if (i == 0u) {
+        atomicStore(&bp_table[bp_state(BP_H)], 0u);
+        atomicStore(&bp_table[bp_state(BP_RAN)], 1u);
+    }
 }
 
 @compute @workgroup_size(64)
-fn hash_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i == 0u) {
+fn bp_clear_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
+    bp_clear_table(gid.x);
+    if (gid.x == 0u) {
         atomicStore(&pair_counts[0], 0u);
         atomicStore(&pair_counts[1], 0u);
     }
-    if (i <= sim.hash_table_mask) {
-        atomicStore(&hash_head[i], 0xffffffffu);
-    }
 }
 
 @compute @workgroup_size(64)
-fn hash_clear_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i == 0u) {
+fn bp_clear_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
+    bp_clear_table(gid.x);
+    if (gid.x == 0u) {
         atomicStore(&pair_counts[1], 0u);
     }
-    if (i <= sim.hash_table_mask) {
-        atomicStore(&hash_head[i], 0xffffffffu);
+}
+
+// Box record: (lo.xyz, element id), (hi.xyz, cell_key), as u32 bits. id BP_NONE: not inserted.
+fn bp_store_box(e: u32, lo: vec3<f32>, hi: vec3<f32>, id: u32) {
+    bp_elems[2u * e] = vec4<u32>(bitcast<vec3<u32>>(lo), id);
+    bp_elems[2u * e + 1u] = vec4<u32>(bitcast<vec3<u32>>(hi), 0u);
+}
+
+fn bp_half_extent(lo: vec3<f32>, hi: vec3<f32>) -> u32 {
+    let h = 0.5 * (hi - lo);
+    return bitcast<u32>(max(h.x, max(h.y, h.z)));
+}
+
+@compute @workgroup_size(64)
+fn bp_extent_faces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    if (li == 0u) { atomicStore(&wg_h, 0u); }
+    workgroupBarrier();
+    let f_id = gid.x;
+    if (f_id < sim.num_faces) {
+        let f = faces[f_id];
+        if (f.w != 0u) {
+            bp_store_box(f_id, vec3<f32>(0.0), vec3<f32>(0.0), BP_NONE);
+        } else {
+            let a = candidate[f.x].xyz;
+            let b = candidate[f.y].xyz;
+            let c = candidate[f.z].xyz;
+            let lo = min(a, min(b, c));
+            let hi = max(a, max(b, c));
+            bp_store_box(f_id, lo, hi, f_id);
+            atomicMax(&wg_h, bp_half_extent(lo, hi));
+        }
+    }
+    workgroupBarrier();
+    if (li == 0u) { atomicMax(&bp_table[bp_state(BP_H)], atomicLoad(&wg_h)); }
+}
+
+@compute @workgroup_size(64)
+fn bp_extent_edges(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    if (li == 0u) { atomicStore(&wg_h, 0u); }
+    workgroupBarrier();
+    let e_id = gid.x;
+    if (e_id < sim.num_edges) {
+        let e = edges[e_id];
+        let p = candidate[e.x].xyz;
+        let q = candidate[e.y].xyz;
+        let lo = min(p, q);
+        let hi = max(p, q);
+        bp_store_box(e_id, lo, hi, e_id);
+        atomicMax(&wg_h, bp_half_extent(lo, hi));
+    }
+    workgroupBarrier();
+    if (li == 0u) { atomicMax(&bp_table[bp_state(BP_H)], atomicLoad(&wg_h)); }
+}
+
+fn bp_count(e: u32) {
+    let r0 = bp_elems[2u * e];
+    if (r0.w == BP_NONE) {
+        bp_rank[e] = vec2<u32>(BP_NONE, 0u);
+        return;
+    }
+    let r1 = bp_elems[2u * e + 1u];
+    let centre = 0.5 * (bitcast<vec3<f32>>(r0.xyz) + bitcast<vec3<f32>>(r1.xyz));
+    let cell = bp_cell(centre, bp_cell_size());
+    let b = cell_bucket(cell);
+    let t = sim.hash_table_mask + 1u;
+    bp_rank[e] = vec2<u32>(atomicAdd(&bp_table[t + b], 1u), b);
+    bp_elems[2u * e + 1u].w = cell_key(cell);
+}
+
+@compute @workgroup_size(64)
+fn bp_count_faces(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < sim.num_faces) { bp_count(gid.x); }
+}
+
+@compute @workgroup_size(64)
+fn bp_count_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < sim.num_edges) { bp_count(gid.x); }
+}
+
+fn bp_scatter(e: u32) {
+    let rb = bp_rank[e];
+    if (rb.x == BP_NONE) { return; }
+    let slot = atomicLoad(&bp_table[rb.y]) + rb.x;
+    bp_cells[2u * slot] = bp_elems[2u * e];
+    bp_cells[2u * slot + 1u] = bp_elems[2u * e + 1u];
+}
+
+@compute @workgroup_size(64)
+fn bp_scatter_faces(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < sim.num_faces) { bp_scatter(gid.x); }
+}
+
+@compute @workgroup_size(64)
+fn bp_scatter_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x < sim.num_edges) { bp_scatter(gid.x); }
+}
+
+fn flush_vt(v_id: u32, batch: ptr<function, array<u32, PAIR_BATCH>>, nb: u32) {
+    let base = atomicAdd(&pair_counts[0], nb);
+    for (var k: u32 = 0u; k < nb; k++) {
+        if (base + k < sim.max_vt_pairs) { vt_pairs[base + k] = vec2<u32>(v_id, (*batch)[k]); }
     }
 }
 
-@compute @workgroup_size(64)
-fn hash_insert_faces(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let f_id = gid.x;
-    if (f_id >= sim.num_faces) { return; }
-    let f = faces[f_id];
-    if (f.w != 0u) { return; }
-    let center = (candidate[f.x].xyz + candidate[f.y].xyz + candidate[f.z].xyz) * (1.0 / 3.0);
-    let cell_size = max(sim.query_radius * 2.5, 0.06);
-    let c = vec3<i32>(floor(center / cell_size));
-    let bucket = cell_hash(c, sim.hash_table_mask);
-    let prev = atomicExchange(&hash_head[bucket], f_id);
-    prim_next[f_id] = prev;
+fn flush_ee(e0: u32, batch: ptr<function, array<u32, PAIR_BATCH>>, nb: u32) {
+    let base = atomicAdd(&pair_counts[1], nb);
+    for (var k: u32 = 0u; k < nb; k++) {
+        if (base + k < sim.ee_params.x) { ee_pairs[base + k] = vec2<u32>(e0, (*batch)[k]); }
+    }
 }
 
-@compute @workgroup_size(64)
-fn hash_query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let v_id = gid.x;
-    if (v_id >= sim.num_verts) { return; }
+// The VT pairs of vertex v_id: appended (rebuild false) or written from vt_pairs[off]
+// (rebuild true). Returns how many there are. Same acceptance as the capped walk had.
+fn bp_visit_vt(v_id: u32, rebuild: bool, off: u32) -> u32 {
     let p = candidate[v_id].xyz;
     let rv = rest_pos[v_id];
-    let cell_size = max(sim.query_radius * 2.5, 0.06);
-    let base_c = vec3<i32>(floor(p / cell_size));
+    let s = bp_cell_size();
     let r2 = sim.query_radius * sim.query_radius;
-
-    for (var dz: i32 = -1; dz <= 1; dz++) {
-        for (var dy: i32 = -1; dy <= 1; dy++) {
-            for (var dx: i32 = -1; dx <= 1; dx++) {
-                let bucket = cell_hash(base_c + vec3<i32>(dx, dy, dz), sim.hash_table_mask);
-                var f_id = atomicLoad(&hash_head[bucket]);
-                var hops: u32 = 0u;
-                while (f_id != 0xffffffffu && hops < 64u) {
-                    hops++;
+    let t = sim.hash_table_mask + 1u;
+    let c0 = bp_cell(p - vec3<f32>(s), s);
+    let nc = bp_window(c0, bp_cell(p + vec3<f32>(s), s));
+    var batch: array<u32, PAIR_BATCH>;
+    var nb: u32 = 0u;
+    var n: u32 = 0u;
+    for (var dz: i32 = 0; dz <= nc.z; dz++) {
+        for (var dy: i32 = 0; dy <= nc.y; dy++) {
+            for (var dx: i32 = 0; dx <= nc.x; dx++) {
+                let cell = c0 + vec3<i32>(dx, dy, dz);
+                let key = cell_key(cell);
+                let b = cell_bucket(cell);
+                let beg = atomicLoad(&bp_table[b]);
+                let end = beg + atomicLoad(&bp_table[t + b]);
+                for (var i = beg; i < end; i++) {
+                    let r1 = bp_cells[2u * i + 1u];
+                    if (r1.w != key) { continue; }
+                    let r0 = bp_cells[2u * i];
+                    let gap = max(max(bitcast<vec3<f32>>(r0.xyz) - p, p - bitcast<vec3<f32>>(r1.xyz)), vec3<f32>(0.0));
+                    if (!(dot(gap, gap) <= r2)) { continue; }
+                    let f_id = r0.w;
                     let f = faces[f_id];
-                    if (v_id != f.x && v_id != f.y && v_id != f.z) {
-                        let ra = rest_pos[f.x];
-                        var same_nb = false;
-                        if (abs(rv.w - ra.w) < 0.5) {
-                            let rc = (ra.xyz + rest_pos[f.y].xyz + rest_pos[f.z].xyz) * (1.0 / 3.0);
-                            let rd = rv.xyz - rc;
-                            same_nb = dot(rd, rd) < sim.rest_excl_r2;
-                        }
-                        if (!same_nb) {
-                            let a = candidate[f.x].xyz;
-                            let b = candidate[f.y].xyz;
-                            let c = candidate[f.z].xyz;
-                            let lo = min(a, min(b, c));
-                            let hi = max(a, max(b, c));
-                            let gap = max(max(lo - p, p - hi), vec3<f32>(0.0));
-                            if (dot(gap, gap) <= r2) {
-                                let slot = atomicAdd(&pair_counts[0], 1u);
-                                if (slot < sim.max_vt_pairs) {
-                                    vt_pairs[slot] = vec2<u32>(v_id, f_id);
-                                }
-                            }
+                    if (v_id == f.x || v_id == f.y || v_id == f.z) { continue; }
+                    let ra = rest_pos[f.x];
+                    if (abs(rv.w - ra.w) < 0.5) {
+                        let rc = (ra.xyz + rest_pos[f.y].xyz + rest_pos[f.z].xyz) * (1.0 / 3.0);
+                        let rd = rv.xyz - rc;
+                        if (dot(rd, rd) < sim.rest_excl_r2) { continue; }
+                    }
+                    if (rebuild) {
+                        if (off + n < sim.max_vt_pairs) { vt_pairs[off + n] = vec2<u32>(v_id, f_id); }
+                    } else {
+                        batch[nb] = f_id;
+                        nb++;
+                        if (nb == PAIR_BATCH) {
+                            flush_vt(v_id, &batch, nb);
+                            nb = 0u;
                         }
                     }
-                    f_id = prim_next[f_id];
+                    n++;
                 }
             }
         }
     }
+    if (nb > 0u) { flush_vt(v_id, &batch, nb); }
+    return n;
 }
 
-@compute @workgroup_size(64)
-fn hash_insert_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let e_id = gid.x;
-    if (sim.ee_params.y == 0u || e_id >= sim.num_edges) { return; }
-    let e = edges[e_id];
-    let mid = 0.5 * (candidate[e.x].xyz + candidate[e.y].xyz);
-    let cell_size = max(sim.query_radius * 2.5, 0.06);
-    let c = vec3<i32>(floor(mid / cell_size));
-    let bucket = cell_hash(c, sim.hash_table_mask);
-    let prev = atomicExchange(&hash_head[bucket], e_id);
-    prim_next[e_id] = prev;
-}
-
-@compute @workgroup_size(64)
-fn hash_query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let e0 = gid.x;
-    if (sim.ee_params.y == 0u || e0 >= sim.num_edges) { return; }
+// The EE pairs (e0, e1 > e0) of edge e0, as bp_visit_vt.
+fn bp_visit_ee(e0: u32, rebuild: bool, off: u32) -> u32 {
     let ea = edges[e0];
     let p0 = candidate[ea.x].xyz;
     let q0 = candidate[ea.y].xyz;
     let lo0 = min(p0, q0);
     let hi0 = max(p0, q0);
-    let mid0 = 0.5 * (p0 + q0);
     let ra0 = rest_pos[ea.x];
     let rmid0 = 0.5 * (ra0.xyz + rest_pos[ea.y].xyz);
-    let cell_size = max(sim.query_radius * 2.5, 0.06);
-    let base_c = vec3<i32>(floor(mid0 / cell_size));
+    let s = bp_cell_size();
     let r2 = sim.query_radius * sim.query_radius;
     let max_ee = sim.ee_params.x;
-
-    for (var dz: i32 = -1; dz <= 1; dz++) {
-        for (var dy: i32 = -1; dy <= 1; dy++) {
-            for (var dx: i32 = -1; dx <= 1; dx++) {
-                let bucket = cell_hash(base_c + vec3<i32>(dx, dy, dz), sim.hash_table_mask);
-                var e1 = atomicLoad(&hash_head[bucket]);
-                var hops: u32 = 0u;
-                while (e1 != 0xffffffffu && hops < 48u) {
-                    hops++;
-                    if (e0 < e1) {
-                        let eb = edges[e1];
-                        if (ea.x != eb.x && ea.x != eb.y && ea.y != eb.x && ea.y != eb.y) {
-                            let rb0 = rest_pos[eb.x];
-                            var same_nb = false;
-                            if (abs(ra0.w - rb0.w) < 0.5) {
-                                let rmid1 = 0.5 * (rb0.xyz + rest_pos[eb.y].xyz);
-                                let rd = rmid0 - rmid1;
-                                same_nb = dot(rd, rd) < sim.rest_excl_r2;
-                            }
-                            if (!same_nb) {
-                                let p1 = candidate[eb.x].xyz;
-                                let q1 = candidate[eb.y].xyz;
-                                let lo1 = min(p1, q1);
-                                let hi1 = max(p1, q1);
-                                let gap = max(max(lo0 - hi1, lo1 - hi0), vec3<f32>(0.0));
-                                if (dot(gap, gap) <= r2) {
-                                    let slot = atomicAdd(&pair_counts[1], 1u);
-                                    if (slot < max_ee) {
-                                        ee_pairs[slot] = vec2<u32>(e0, e1);
-                                    }
-                                }
-                            }
+    let t = sim.hash_table_mask + 1u;
+    let c0 = bp_cell(lo0 - vec3<f32>(s), s);
+    let nc = bp_window(c0, bp_cell(hi0 + vec3<f32>(s), s));
+    var batch: array<u32, PAIR_BATCH>;
+    var nb: u32 = 0u;
+    var n: u32 = 0u;
+    for (var dz: i32 = 0; dz <= nc.z; dz++) {
+        for (var dy: i32 = 0; dy <= nc.y; dy++) {
+            for (var dx: i32 = 0; dx <= nc.x; dx++) {
+                let cell = c0 + vec3<i32>(dx, dy, dz);
+                let key = cell_key(cell);
+                let b = cell_bucket(cell);
+                let beg = atomicLoad(&bp_table[b]);
+                let end = beg + atomicLoad(&bp_table[t + b]);
+                for (var i = beg; i < end; i++) {
+                    let r1 = bp_cells[2u * i + 1u];
+                    if (r1.w != key) { continue; }
+                    let r0 = bp_cells[2u * i];
+                    let e1 = r0.w;
+                    if (e0 >= e1) { continue; }
+                    let gap = max(max(lo0 - bitcast<vec3<f32>>(r1.xyz), bitcast<vec3<f32>>(r0.xyz) - hi0), vec3<f32>(0.0));
+                    if (!(dot(gap, gap) <= r2)) { continue; }
+                    let eb = edges[e1];
+                    if (ea.x == eb.x || ea.x == eb.y || ea.y == eb.x || ea.y == eb.y) { continue; }
+                    let rb0 = rest_pos[eb.x];
+                    if (abs(ra0.w - rb0.w) < 0.5) {
+                        let rmid1 = 0.5 * (rb0.xyz + rest_pos[eb.y].xyz);
+                        let rd = rmid0 - rmid1;
+                        if (dot(rd, rd) < sim.rest_excl_r2) { continue; }
+                    }
+                    if (rebuild) {
+                        if (off + n < max_ee) { ee_pairs[off + n] = vec2<u32>(e0, e1); }
+                    } else {
+                        batch[nb] = e1;
+                        nb++;
+                        if (nb == PAIR_BATCH) {
+                            flush_ee(e0, &batch, nb);
+                            nb = 0u;
                         }
                     }
-                    e1 = prim_next[e1];
+                    n++;
                 }
             }
         }
     }
+    if (nb > 0u) { flush_ee(e0, &batch, nb); }
+    return n;
+}
+
+// bp_q, per pair type: [0, Q) pairs found per query element, [Q, 2Q) their offsets (the scan,
+// after an overflow only). Q = num_verts for VT, num_edges for EE.
+@compute @workgroup_size(64)
+fn bp_query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let v_id = gid.x;
+    if (v_id >= sim.num_verts) { return; }
+    bp_q[v_id] = bp_visit_vt(v_id, false, 0u);
+}
+
+@compute @workgroup_size(64)
+fn bp_query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let e0 = gid.x;
+    if (sim.ee_params.y == 0u || e0 >= sim.num_edges) { return; }
+    bp_q[e0] = bp_visit_ee(e0, false, 0u);
+}
+
+@compute @workgroup_size(64)
+fn bp_rebuild_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let v_id = gid.x;
+    if (v_id >= sim.num_verts) { return; }
+    let n = bp_q[v_id];
+    let off = bp_q[sim.num_verts + v_id];
+    if (n == 0u || off + n > sim.max_vt_pairs) { return; }
+    bp_visit_vt(v_id, true, off);
+    atomicMax(&bp_table[bp_state(BP_KEPT)], off + n);
+}
+
+@compute @workgroup_size(64)
+fn bp_rebuild_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let e0 = gid.x;
+    if (sim.ee_params.y == 0u || e0 >= sim.num_edges) { return; }
+    let n = bp_q[e0];
+    let off = bp_q[sim.num_edges + e0];
+    if (n == 0u || off + n > sim.ee_params.x) { return; }
+    bp_visit_ee(e0, true, off);
+    atomicMax(&bp_table[bp_state(BP_KEPT)], off + n);
 }
 
 // Closest point on triangle (Ericson)

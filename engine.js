@@ -12,7 +12,8 @@
  */
 
 import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
-import { HASH_TABLE_SIZE, MAX_VT_PAIRS, MAX_EE_PAIRS, encodeSubsteps } from "./step_sequence.js";
+import { encodeSubsteps } from "./step_sequence.js";
+import { Broadphase, createBroadphasePipelines } from "./broadphase.js";
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
@@ -141,35 +142,16 @@ export class TinyNedoWebGPUSolver {
       superOutBuf = mkBuf(Math.max(S2, 1) * 32 * 4, S);
     }
 
-    const hashHeadBuf = mkBuf(HASH_TABLE_SIZE * 4, S);
-    const primNextBuf = mkBuf(Math.max(F, E, 1) * 4, S);
-    const vtPairsBuf = mkBuf(MAX_VT_PAIRS * 8, S);
-    const eePairsBuf = mkBuf(MAX_EE_PAIRS * 8, S);
-    const pairCountsBuf = mkBuf(16, S);
-    this.indirectBuf = mkBuf(32, S | GPUBufferUsage.INDIRECT);
-    const indUniformBuf = mkBuf(new Uint32Array([MAX_VT_PAIRS, MAX_EE_PAIRS, 0, 0]), U);
-
     const mPhys = device.createShaderModule({ code: shaders.physics });
+    // Self-contact broadphase: hash grid, pair buffers and their dispatch arguments.
+    this.broadphase = new Broadphase(device, createBroadphasePipelines(device, mPhys),
+      { verts: N, faces: F, edges: E, faceIdx: mesh.faces, edgeIdx: mesh.edges, restPos },
+      { pairsPerElement: opts.pairsPerElement });
+    const { vtPairs: vtPairsBuf, eePairs: eePairsBuf, pairCounts: pairCountsBuf } = this.broadphase;
+    this.indirectBuf = this.broadphase.indirect;
     const mTet = device.createShaderModule({ code: shaders.tet });
     const mNedo = device.createShaderModule({ code: shaders.nedo });
     const mDat = device.createShaderModule({ code: shaders.dat });
-    const mInd = device.createShaderModule({
-      code: `
-        struct IndParams { max_vt: u32, max_ee: u32, _p0: u32, _p1: u32 };
-        @group(0) @binding(0) var<uniform> ip: IndParams;
-        @group(0) @binding(1) var<storage, read_write> pair_counts: array<u32>;
-        @group(0) @binding(2) var<storage, read_write> indirect: array<u32>;
-        @compute @workgroup_size(1)
-        fn build_indirect() {
-          let vt = min(pair_counts[0], ip.max_vt);
-          let ee = min(pair_counts[1], ip.max_ee);
-          pair_counts[0] = vt;
-          pair_counts[1] = ee;
-          indirect[0] = (vt + 63u) / 64u; indirect[1] = 1u; indirect[2] = 1u; indirect[3] = 0u;
-          indirect[4] = (ee + 63u) / 64u; indirect[5] = 1u; indirect[6] = 1u; indirect[7] = 0u;
-        }
-      `,
-    });
 
     const cp = (module, entryPoint) =>
       device.createComputePipeline({ layout: "auto", compute: { module, entryPoint } });
@@ -179,13 +161,6 @@ export class TinyNedoWebGPUSolver {
     this.pGradResolve = cp(mPhys, "grad_resolve");
     this.pElasticGrad = cp(mPhys, "cloth_elastic_grad");
     this.pTetElastic = cp(mTet, "tet_elastic_grad");
-    this.pHashClear = cp(mPhys, "hash_clear");
-    this.pHashClearEE = cp(mPhys, "hash_clear_ee");
-    this.pHashInsert = cp(mPhys, "hash_insert_faces");
-    this.pHashQuery = cp(mPhys, "hash_query_vt");
-    this.pHashInsertEE = cp(mPhys, "hash_insert_edges");
-    this.pHashQueryEE = cp(mPhys, "hash_query_ee");
-    this.pBuildIndirect = cp(mInd, "build_indirect");
     this.pVtContactGrad = cp(mPhys, "cloth_vt_contact_grad");
     this.pEeContactGrad = cp(mPhys, "cloth_ee_contact_grad");
 
@@ -221,43 +196,15 @@ export class TinyNedoWebGPUSolver {
         entries: pairs.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
       });
 
+    this.broadphase.bind({
+      sim: this.simUniformBuf, faces: this.facesBuf, edges: edgesBuf, restPos: restPosBuf, candidate: this.candidateBuf,
+    });
     this.bgs = {
-      ind: [bgAuto(this.pBuildIndirect, 0, [[0, indUniformBuf], [1, pairCountsBuf], [2, this.indirectBuf]])],
       prepare: [
         bgAuto(this.pPrepare, 0, [[0, this.simUniformBuf]]),
         bgAuto(this.pPrepare, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [5, predDispBuf]]),
         bgAuto(this.pPrepare, 2, []),
         bgAuto(this.pPrepare, 3, [[0, this.capSetBuf], [1, this.pinTargetsBuf]]),
-      ],
-      hashClear: [
-        bgAuto(this.pHashClear, 0, [[0, this.simUniformBuf]]),
-        bgAuto(this.pHashClear, 1, []),
-        bgAuto(this.pHashClear, 2, [[0, hashHeadBuf], [3, pairCountsBuf]]),
-      ],
-      hashClearEE: [
-        bgAuto(this.pHashClearEE, 0, [[0, this.simUniformBuf]]),
-        bgAuto(this.pHashClearEE, 1, []),
-        bgAuto(this.pHashClearEE, 2, [[0, hashHeadBuf], [3, pairCountsBuf]]),
-      ],
-      hashInsert: [
-        bgAuto(this.pHashInsert, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
-        bgAuto(this.pHashInsert, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashInsert, 2, [[0, hashHeadBuf], [1, primNextBuf]]),
-      ],
-      hashQuery: [
-        bgAuto(this.pHashQuery, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [7, restPosBuf]]),
-        bgAuto(this.pHashQuery, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashQuery, 2, [[0, hashHeadBuf], [1, primNextBuf], [2, vtPairsBuf], [3, pairCountsBuf]]),
-      ],
-      hashInsertEE: [
-        bgAuto(this.pHashInsertEE, 0, [[0, this.simUniformBuf], [6, edgesBuf]]),
-        bgAuto(this.pHashInsertEE, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashInsertEE, 2, [[0, hashHeadBuf], [1, primNextBuf]]),
-      ],
-      hashQueryEE: [
-        bgAuto(this.pHashQueryEE, 0, [[0, this.simUniformBuf], [6, edgesBuf], [7, restPosBuf]]),
-        bgAuto(this.pHashQueryEE, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashQueryEE, 2, [[0, hashHeadBuf], [1, primNextBuf], [3, pairCountsBuf], [4, eePairsBuf]]),
       ],
       vertexGrad: [
         bgAuto(this.pVertexGrad, 0, [[0, this.simUniformBuf], [7, restPosBuf]]),
@@ -440,7 +387,8 @@ export class TinyNedoWebGPUSolver {
       fetch(`${baseUrl}/shaders/tiny_nedo_v3_super.wgsl`, noCache).then((r) => r.ok ? r.text() : ""),
       fetch(`${baseUrl}/shaders/planar_dat.wgsl`, noCache).then((r) => r.text()),
     ]);
-    return new TinyNedoWebGPUSolver(device, mesh, weightBytes, { physics, tet, nedo, superV3, dat }, { hasF16, hasSubgroups });
+    return new TinyNedoWebGPUSolver(device, mesh, weightBytes, { physics, tet, nedo, superV3, dat },
+      { hasF16, hasSubgroups, pairsPerElement: opts.pairsPerElement });
   }
 
   eeEnabled(opts = {}) {
@@ -472,6 +420,7 @@ export class TinyNedoWebGPUSolver {
     const pt = opts.pullTarget ?? [0, 0, 0];
     const wind = opts.wind ?? [0, 0, 0];
     const floorY = opts.floorY ?? 0.0;
+    const bpf = this.broadphase.simFields();
 
     const sim = packUniforms(SIM_PARAMS, {
       num_verts: this.numVerts, num_faces: this.numFaces, num_hinges: this.numHinges, num_edges: this.numEdges,
@@ -479,7 +428,7 @@ export class TinyNedoWebGPUSolver {
       bulk, stretch_slope: slope, contact_r: opts.contactRadius ?? 0.012, contact_k: opts.contactStiffness ?? 1.8e4,
       friction: opts.friction ?? 0.35, friction_eps: 0.01, query_radius: queryRadius, curv_thresh: 0.0,
       pull_target: [pt[0], pt[1], pt[2], opts.pullStiffness ?? 0.0],
-      pull_vertex: opts.pullVertex ?? 0, max_vt_pairs: MAX_VT_PAIRS, rest_excl_r2: this.restExclR2, hash_table_mask: HASH_TABLE_SIZE - 1,
+      pull_vertex: opts.pullVertex ?? 0, max_vt_pairs: bpf.max_vt_pairs, rest_excl_r2: this.restExclR2, hash_table_mask: bpf.hash_table_mask,
       sphere_pos: [sp[0], sp[1], sp[2], sp[3]],
       sphere_vel: [sv[0], sv[1], sv[2], sv[3]],
       box_pos: [bp[0], bp[1], bp[2], bp[3]],
@@ -487,7 +436,7 @@ export class TinyNedoWebGPUSolver {
       box_rot0: [r0[0], r0[1], r0[2], bv[0]],
       box_rot1: [r1[0], r1[1], r1[2], bv[1]],
       box_rot2: [r2[0], r2[1], r2[2], bv[2]],
-      ee_params: [MAX_EE_PAIRS, this.eeEnabled(opts) ? 1 : 0, this.activeCapsules, usePinTargets ? 1 : 0],
+      ee_params: [bpf.max_ee_pairs, this.eeEnabled(opts) ? 1 : 0, this.activeCapsules, usePinTargets ? 1 : 0],
       wind_vec: [wind[0], wind[1], wind[2], opts.windDrag ?? 0.0],
       aniso_params: [opts.warpScale ?? 1.0, opts.weftScale ?? 1.0, opts.windLift ?? 0.35, floorY],
     });
@@ -509,13 +458,7 @@ export class TinyNedoWebGPUSolver {
     const b = this.bgs;
     return {
       prepare: [this.pPrepare, b.prepare],
-      hashClear: [this.pHashClear, b.hashClear],
-      hashInsert: [this.pHashInsert, b.hashInsert],
-      hashQuery: [this.pHashQuery, b.hashQuery],
-      hashClearEE: [this.pHashClearEE, b.hashClearEE],
-      hashInsertEE: [this.pHashInsertEE, b.hashInsertEE],
-      hashQueryEE: [this.pHashQueryEE, b.hashQueryEE],
-      buildIndirect: [this.pBuildIndirect, b.ind],
+      ...this.broadphase.stages,
       datInit: [this.pDatInit, b.datInit],
       datVtPred: [this.pDatVtTrunc, b.datVtPred],
       datEePred: [this.pDatEeTrunc, b.datEePred],
@@ -558,8 +501,14 @@ export class TinyNedoWebGPUSolver {
       verts: this.numVerts, faces: this.numFaces, hinges: this.numHinges, edges: this.numEdges,
       tets: this.numTets, clusters: this.numClusters, supers: this.isV3 ? this.numSupers : 0,
       substeps: opts.substeps ?? 2, iterations: opts.iterations ?? 8,
-      broadphaseEvery: 4, enableEE: this.eeEnabled(opts), indirect: this.indirectBuf,
+      broadphaseEvery: 4, buckets: this.broadphase.tableSize, enableEE: this.eeEnabled(opts),
+      indirect: this.indirectBuf, rebuildArgs: this.broadphase.rebuildArgs,
     });
     pass.end();
+  }
+
+  /** Broadphase statistics so far (Broadphase.readStats in broadphase.js); does not stall the steps. */
+  readBroadphaseStats() {
+    return this.broadphase.readStats();
   }
 }
