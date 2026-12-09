@@ -1457,7 +1457,7 @@ class TinyNedoDemo {
 
       // 2-Way GPU Rigid-Deformable Coupling bind groups
       rigidClear: [bgAuto(this.pRigidClear, 0, [[0, this.rigidUniformBuf], [2, this.rigidAccBuf]])],
-      rigidCouple: [bgAuto(this.pRigidCouple, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf], [3, this.posCurrBuf], [4, this.candidateBuf], [6, this.gradBuf]])],
+      rigidCouple: [bgAuto(this.pRigidCouple, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf], [3, this.posCurrBuf], [4, this.candidateBuf], [6, this.gradAccBuf]])],
       rigidProject: [bgAuto(this.pRigidProject, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [4, this.candidateBuf], [5, this.velCurrBuf]])],
       rigidIntegrate: [bgAuto(this.pRigidIntegrate, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf]])],
 
@@ -1470,7 +1470,7 @@ class TinyNedoDemo {
           { binding: 2, resource: this.voxelSdfSampler },
           { binding: 3, resource: { buffer: this.posCurrBuf } },
           { binding: 4, resource: { buffer: this.candidateBuf } },
-          { binding: 6, resource: { buffer: this.gradBuf } },
+          { binding: 6, resource: { buffer: this.gradAccBuf } },
         ],
       })],
       voxelProject: [this.device.createBindGroup({
@@ -1492,7 +1492,7 @@ class TinyNedoDemo {
       rodGrad: [bgAuto(this.pRodGrad, 0, [
         [0, this.rodUniformBuf], [1, this.rodSegsBuf], [2, this.rodSegMetaBuf],
         [3, this.rodBendsBuf], [4, this.rodBendMetaBuf], [5, this.candidateBuf],
-        [6, this.velCurrBuf], [7, this.gradBuf],
+        [6, this.velCurrBuf], [7, this.gradAccBuf],
       ])],
       rodRibbons: [
         null,

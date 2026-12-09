@@ -38,17 +38,30 @@ struct RigidParams {
 @group(0) @binding(3) var<storage, read> pos_curr: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> candidate: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> vel_curr: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> grad_u32: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> grad_acc: array<atomic<u32>>; // 8 u32 per vertex
 
-fn atomicAddF32_r(idx: u32, delta: f32) {
-    if (delta == 0.0) { return; }
-    var old_bits = atomicLoad(&grad_u32[idx]);
-    loop {
-        let new_bits = bitcast<u32>(bitcast<f32>(old_bits) + delta);
-        let res = atomicCompareExchangeWeak(&grad_u32[idx], old_bits, new_bits);
-        if (res.exchanged) { break; }
-        old_bits = res.old_value;
+// Fixed-point gradient scatter, the same as grad_fix_add in physics_grad.wgsl (which
+// explains it): grad_acc holds 8 u32 per vertex (lo.xyz, flags, hi.xyz, unused), and
+// grad_resolve adds the exact sum to the vertex term after every scatter of the iteration.
+const GRAD_FIX_LIMIT_r: f32 = 16777216.0;
+
+fn grad_fix_add_r(word: u32, c: f32) {
+    if (c == 0.0) { return; }
+    let m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT_r)) {
+        atomicOr(&grad_acc[(word & ~7u) + 3u], 1u);
+        return;
     }
+    let hm = floor(m);
+    var lo = u32(round((m - hm) * 4294967296.0));
+    var hi = u32(hm);
+    if (c < 0.0) {
+        hi = ~hi + select(0u, 1u, lo == 0u);
+        lo = 0u - lo;
+    }
+    let old = atomicAdd(&grad_acc[word], lo);
+    let dh = hi + select(0u, 1u, old > ~lo);
+    if (dh != 0u) { atomicAdd(&grad_acc[word + 4u], dh); }
 }
 
 fn quat_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -130,10 +143,10 @@ fn rigid_contact_couple(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Apply gradient to deformable vertex
-        let base = i * 4u;
-        atomicAddF32_r(base + 0u, g_col.x);
-        atomicAddF32_r(base + 1u, g_col.y);
-        atomicAddF32_r(base + 2u, g_col.z);
+        let base = i * 8u;
+        grad_fix_add_r(base + 0u, g_col.x);
+        grad_fix_add_r(base + 1u, g_col.y);
+        grad_fix_add_r(base + 2u, g_col.z);
 
         // Newton's 3rd Law: force on deformable = -g_col => force on rigid body = +g_col!
         if (b.pos_invm.w > 0.0) {
