@@ -138,7 +138,12 @@ struct TinyNedoVulkanSolver {
     uint32_t numRigidBodies = 0, voxelSdfRes = 0;
     float voxelBmin[3] = {0, 0, 0}, voxelBmax[3] = {1, 1, 1};
     uint32_t numRodSegs = 0, numRodBends = 0, numStrands = 0, nodesPerStrand = 0;
-    uint32_t hashTableSize = 16384u, maxVtPairs = 65536u, maxEePairs = 65536u;
+    // Self-contact broadphase (broadphase_contact.comp): the hash table's bucket count, the pair
+    // buffers' capacities (EE 0 until ensureEE makes its structures), the largest capacity the
+    // device can bind, the words of block_sums each scan uses, and the H limits (f32).
+    uint32_t hashTableSize = 1024u, maxVtPairs = 0u, maxEePairs = 0u, maxPairsLimit = 0u, blockSumStride = 0u;
+    float vtHLimit = 0.0f, eeHLimit = 0.0f;
+    bool eeReady = false;
     float restExclR2 = 0.0025f;
     CapsuleUBO capData{};
 
@@ -150,7 +155,10 @@ struct TinyNedoVulkanSolver {
     VkBuf bTets, bTetDmInv, bTetMat;
     VkBuf bCsrRow, bCsrNbr, bClusterId, bClusterInv, bCoarseRow, bCoarseNbr;
     VkBuf bSuperId, bSuperInv, bSuperRow, bSuperNbr, bSuperAcc, bSuperH, bSuperOut;
-    VkBuf bHashHead, bPrimNext, bPrimAabb, bVtPairs, bEePairs, bPairCounts, bIndirect, bFracU32;
+    VkBuf bVtTable, bVtCells, bVtElems, bVtRank, bVtQ;
+    VkBuf bEeTable, bEeCells, bEeElems, bEeRank, bEeQ;
+    VkBuf bBlockSums, bBpPlaceholder, bVtPairs, bEePairs, bPairCounts, bIndirect, bFracU32;
+    VkBuf bGradAcc; // fixed-point scatter accumulator, 8 u32 per vertex (grad_resolve.comp)
     VkBuf bGrad, bRawGrad, bLastGrad, bLastUpd, bLogScale, bUpdOut;
     VkBuf bReduceStats, bPoolAcc, bCoarseAcc, bCoarseH, bCoarseOut;
     VkBuf bH0, bV, bDir;
@@ -166,7 +174,7 @@ struct TinyNedoVulkanSolver {
     VkBuf bRodParams, bRodSegs, bRodSegMeta, bRodBends, bRodBendMeta, bRibbonPos, bRibbonNorm;
 
     // Pipelines
-    ComputePipe pPrepare, pVertexGrad, pClothGrad, pTetGrad, pBroadphase, pDatTrunc, pDatOps, pFinishStep;
+    ComputePipe pPrepare, pVertexGrad, pClothGrad, pTetGrad, pBroadphase, pGradResolve, pDatTrunc, pDatOps, pFinishStep;
     ComputePipe pRigid, pVoxelSdf, pTear, pRod;
     ComputePipe pReduce, pEncode, pEncodeCoopMat, pEncodeCoopMat2, pRestrict, pCoarse1, pSuper, pCoarse2;
     ComputePipe pUpdateRepo, pUpdateScalar, pUpdateCoopMat, pUpdateCoopMat2, pFinish;
@@ -403,6 +411,92 @@ static inline void cmdDispatchIndirect(VkCommandBuffer cmd, const ComputePipe& c
     vkCmdDispatchIndirect(cmd, indBuf, offset);
 }
 
+// ---- Self-contact broadphase (broadphase_contact.comp, which explains the method) ----
+struct BroadPC { uint32_t op, a, n, bs; };
+enum : uint32_t {
+    BP_CLEAR = 0, BP_EXTENT = 1, BP_COUNT = 2, BP_SCAN = 3, BP_SCAN_ADD = 4, BP_SCATTER = 5,
+    BP_QUERY_VT = 6, BP_QUERY_EE = 7, BP_CHECK = 8, BP_REBUILD_VT = 9, BP_REBUILD_EE = 10,
+    BP_INDIRECT = 11, BP_VT_GRAD = 12, BP_EE_GRAD = 13,
+};
+static constexpr uint32_t BP_STATE_WORDS = 16, BP_S_H = 0, BP_S_HLIM = 2, BP_S_MAX_TOTAL = 4,
+    BP_S_OVERFLOWS = 5, BP_S_BROADPHASES = 6, BP_S_MAX_H = 7, BP_S_H_CAPPED = 8;
+static constexpr uint32_t BP_SCAN_BLOCK = 1024, BP_MIN_PAIRS = 65536, BP_PAIRS_PER_ELEMENT = 16;
+static constexpr double BP_H_LIMIT_FACTOR = 4.0, BP_GROW_THRESHOLD = 0.75;
+// Byte offsets in bIndirect: the pair passes (BP_INDIRECT), then the rebuild's scan, scan add and
+// rebuild for VT and for EE (BP_CHECK).
+static constexpr VkDeviceSize BP_ARGS_VT = 0, BP_ARGS_EE = 16, BP_ARGS_REBUILD_VT = 32, BP_ARGS_REBUILD_EE = 80;
+
+static uint32_t groups64(uint32_t n) { return (n + 63u) / 64u; }
+
+// Records one broadphase: VT (if there are faces) and EE (if enabled) side by side, then the
+// check, the deterministic rebuild after an overflow (indirect: nothing runs otherwise), and the
+// pair passes' dispatch arguments.
+static void recordBroadphase(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, bool doEE) {
+    const ComputePipe& bp = s->pBroadphase;
+    const uint32_t T = s->hashTableSize;
+    const bool doVT = s->F > 0;
+    auto both = [&](uint32_t op, uint32_t gVT, uint32_t gEE) {
+        BroadPC vt{op, 0u, 0u, 0u}, ee{op, 1u, 0u, 0u};
+        if (doVT) cmdDispatch(cmd, bp, gVT, &vt, sizeof(vt));
+        if (doEE) cmdDispatch(cmd, bp, gEE, &ee, sizeof(ee));
+        cmdBarrier(cmd);
+    };
+    auto scan = [&](uint32_t op, uint32_t which, uint32_t n) {
+        BroadPC pc{op, which, n, (which & 1u) * s->blockSumStride};
+        cmdDispatch(cmd, bp, (n + BP_SCAN_BLOCK - 1u) / BP_SCAN_BLOCK, &pc, sizeof(pc));
+    };
+    // The VT clear zeroes both pair counts, so it runs even without faces.
+    BroadPC clr{BP_CLEAR, 0u, 0u, 0u};
+    cmdDispatch(cmd, bp, groups64(T), &clr, sizeof(clr));
+    if (doEE) { BroadPC c{BP_CLEAR, 1u, 0u, 0u}; cmdDispatch(cmd, bp, groups64(T), &c, sizeof(c)); }
+    cmdBarrier(cmd);
+    both(BP_EXTENT, groups64(s->F), groups64(s->E));
+    both(BP_COUNT, groups64(s->F), groups64(s->E));
+    if (doVT) scan(BP_SCAN, 0u, T);
+    if (doEE) scan(BP_SCAN, 1u, T);
+    cmdBarrier(cmd);
+    if (doVT) scan(BP_SCAN_ADD, 0u, T);
+    if (doEE) scan(BP_SCAN_ADD, 1u, T);
+    cmdBarrier(cmd);
+    both(BP_SCATTER, groups64(s->F), groups64(s->E));
+    {
+        BroadPC qv{BP_QUERY_VT, 0u, 0u, 0u}, qe{BP_QUERY_EE, 1u, 0u, 0u};
+        if (doVT) cmdDispatch(cmd, bp, groups64(s->N), &qv, sizeof(qv));
+        if (doEE) cmdDispatch(cmd, bp, groups64(s->E), &qe, sizeof(qe));
+        cmdBarrier(cmd);
+    }
+    BroadPC chk{BP_CHECK, 0u, 0u, 0u};
+    cmdDispatch(cmd, bp, 1u, &chk, sizeof(chk));
+    cmdIndirectBarrier(cmd);
+    // Rebuild (zero workgroups unless that pair buffer overflowed).
+    BroadPC vs{BP_SCAN, 2u, s->N, 0u}, va{BP_SCAN_ADD, 2u, s->N, 0u}, vr{BP_REBUILD_VT, 0u, 0u, 0u};
+    BroadPC es{BP_SCAN, 3u, s->E, s->blockSumStride}, ea{BP_SCAN_ADD, 3u, s->E, s->blockSumStride}, er{BP_REBUILD_EE, 1u, 0u, 0u};
+    if (doVT) cmdDispatchIndirect(cmd, bp, s->bIndirect.buf, BP_ARGS_REBUILD_VT, &vs, sizeof(vs));
+    if (doEE) cmdDispatchIndirect(cmd, bp, s->bIndirect.buf, BP_ARGS_REBUILD_EE, &es, sizeof(es));
+    cmdBarrier(cmd);
+    if (doVT) cmdDispatchIndirect(cmd, bp, s->bIndirect.buf, BP_ARGS_REBUILD_VT + 16, &va, sizeof(va));
+    if (doEE) cmdDispatchIndirect(cmd, bp, s->bIndirect.buf, BP_ARGS_REBUILD_EE + 16, &ea, sizeof(ea));
+    cmdBarrier(cmd);
+    if (doVT) cmdDispatchIndirect(cmd, bp, s->bIndirect.buf, BP_ARGS_REBUILD_VT + 32, &vr, sizeof(vr));
+    if (doEE) cmdDispatchIndirect(cmd, bp, s->bIndirect.buf, BP_ARGS_REBUILD_EE + 32, &er, sizeof(er));
+    cmdBarrier(cmd);
+    BroadPC ind{BP_INDIRECT, 0u, 0u, 0u};
+    cmdDispatch(cmd, bp, 1u, &ind, sizeof(ind));
+    cmdIndirectBarrier(cmd);
+}
+
+// The VT and EE contact gradients over the pairs (indirect), into the fixed-point accumulator.
+static void recordContactGrad(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, bool doEE) {
+    BroadPC vt{BP_VT_GRAD, 0u, 0u, 0u}, ee{BP_EE_GRAD, 1u, 0u, 0u};
+    cmdDispatchIndirect(cmd, s->pBroadphase, s->bIndirect.buf, BP_ARGS_VT, &vt, sizeof(vt));
+    if (doEE) cmdDispatchIndirect(cmd, s->pBroadphase, s->bIndirect.buf, BP_ARGS_EE, &ee, sizeof(ee));
+}
+
+// Adds the scatter sum to each vertex's own gradient term (after every scatter of the iteration).
+static void recordGradResolve(TinyNedoVulkanSolver* s, VkCommandBuffer cmd) {
+    cmdDispatch(cmd, s->pGradResolve, groups64(s->N), &s->N, sizeof(uint32_t));
+}
+
 static void recordEncode(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode, const NedoPC& pc) {
     uint32_t matrixGroups = (s->N + 31u) / 32u;
     if (mode == TINYNEDO_VK_MODE_COOPMAT2 && s->hasCoopMat2)
@@ -499,6 +593,8 @@ static void recordGradOnlyCmd(TinyNedoVulkanSolver* s) {
         cmdDispatch(cmd, s->pTetGrad, gT, &s->T, sizeof(uint32_t));
         cmdBarrier(cmd);
     }
+    recordGradResolve(s, cmd);
+    cmdBarrier(cmd);
     VK_CHECK(vkEndCommandBuffer(cmd));
 }
 
@@ -514,14 +610,10 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
     uint32_t gF  = (s->F + 63u) / 64u;
     uint32_t gH  = (s->H + 63u) / 64u;
     uint32_t gFH = (std::max(s->F, s->H) + 63u) / 64u;
-    uint32_t gE  = (s->E + 63u) / 64u;
     uint32_t gT  = (s->T + 63u) / 64u;
-    uint32_t gHT = (s->hashTableSize + 63u) / 64u;
     uint32_t gRod = (std::max(s->numRodSegs, s->numRodBends) + 63u) / 64u;
 
     uint32_t opPred = 0u, opAccept = 1u;
-    uint32_t bpClear = 0u, bpInsF = 1u, bpQryVT = 2u, bpInsE = 4u, bpQryEE = 5u;
-    uint32_t bpGradVT = 6u, bpGradEE = 7u, bpIndir = 8u;
     uint32_t dtInit = 0u, dtVtPred = 1u, dtEePred = 2u, dtVtUpd = 3u, dtEeUpd = 4u;
     uint32_t rClear[4] = {0u, 0, 0, 0}, rCouple[4] = {1u, 0, 0, 0}, rProj[4] = {2u, 0, 0, 0}, rInt[4] = {3u, 0, 0, 0};
     uint32_t vGrad[4] = {0u, 0, 0, 0}, vProj[4] = {1u, 0, 0, 0};
@@ -539,17 +631,8 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
         cmdDispatch(cmd, s->pPrepare, gV);
         cmdBarrier(cmd);
 
-        // 2. Spatial-hash VT (+ optional EE) broadphase in parallel at start of substep
-        if (s->F > 0) {
-            cmdDispatch(cmd, s->pBroadphase, gHT, &bpClear, sizeof(bpClear)); cmdBarrier(cmd);
-            cmdDispatch(cmd, s->pBroadphase, gF,  &bpInsF,  sizeof(bpInsF));
-            if (doEE) cmdDispatch(cmd, s->pBroadphase, gE, &bpInsE, sizeof(bpInsE));
-            cmdBarrier(cmd);
-            cmdDispatch(cmd, s->pBroadphase, gV,  &bpQryVT, sizeof(bpQryVT));
-            if (doEE) cmdDispatch(cmd, s->pBroadphase, gE, &bpQryEE, sizeof(bpQryEE));
-            cmdBarrier(cmd);
-            cmdDispatch(cmd, s->pBroadphase, 1u, &bpIndir, sizeof(bpIndir)); cmdIndirectBarrier(cmd);
-        }
+        // 2. Self-contact broadphase (VT, and EE when enabled) at the start of the substep
+        if (s->F > 0) recordBroadphase(s, cmd, doEE);
 
         // 3. Planar-DAT truncation for ballistic prediction
         cmdDispatch(cmd, s->pDatTrunc, gV, &dtInit, sizeof(dtInit)); cmdBarrier(cmd);
@@ -576,18 +659,16 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
             }
             cmdBarrier(cmd);
 
-            // All additive atomicAdd(grad_f32) passes are independent -> run in parallel!
+            // The scatter passes add into the fixed-point accumulator (order-independent), so they
+            // run side by side; grad_resolve then adds the sum to the vertex terms.
             if (gFH > 0) cmdDispatch(cmd, s->pClothGrad, gFH);
             if (gT > 0)  cmdDispatch(cmd, s->pTetGrad, gT, &s->T, sizeof(uint32_t));
             if (doRods)  cmdDispatch(cmd, s->pRod, gRod, &rodGradPC, sizeof(rodGradPC));
-            if (s->F > 0) {
-                cmdDispatchIndirect(cmd, s->pBroadphase, s->bIndirect.buf, 0, &bpGradVT, sizeof(bpGradVT));
-                if (doEE) {
-                    cmdDispatchIndirect(cmd, s->pBroadphase, s->bIndirect.buf, 16, &bpGradEE, sizeof(bpGradEE));
-                }
-            }
+            if (s->F > 0) recordContactGrad(s, cmd, doEE);
             if (doRigid) cmdDispatch(cmd, s->pRigid, gV, rCouple, sizeof(rCouple));
             if (doVoxel) cmdDispatch(cmd, s->pVoxelSdf, gV, vGrad, sizeof(vGrad));
+            cmdBarrier(cmd);
+            recordGradResolve(s, cmd);
             cmdBarrier(cmd);
 
             recordNedoForward(s, cmd, mode);
@@ -962,6 +1043,85 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create_with_device(
     return s;
 }
 
+// Largest per-axis half-extent of the elements' boxes in the rest pose, times BP_H_LIMIT_FACTOR
+// (infinity when there are none): the cell size uses at most this element half-extent. As
+// restHalfExtent in broadphase.js (in double, rounded to f32 once).
+static float bpHalfExtentLimit(const float* restPos, const uint32_t* idx, uint32_t stride, uint32_t corners, uint32_t count) {
+    double h = 0.0;
+    for (uint32_t e = 0; e < count; ++e) {
+        for (uint32_t k = 0; k < 3; ++k) {
+            double lo = INFINITY, hi = -INFINITY;
+            for (uint32_t c = 0; c < corners; ++c) {
+                double x = restPos[size_t(idx[size_t(e) * stride + c]) * 4 + k];
+                if (x < lo) lo = x;
+                if (x > hi) hi = x;
+            }
+            h = std::max(h, 0.5 * (hi - lo));
+        }
+    }
+    return (h > 0.0 && std::isfinite(h)) ? float(BP_H_LIMIT_FACTOR * h) : INFINITY;
+}
+
+static uint32_t bpInitialCapacity(const TinyNedoVulkanSolver* s, uint32_t queries) {
+    uint64_t want = std::max<uint64_t>(BP_MIN_PAIRS, uint64_t(BP_PAIRS_PER_ELEMENT) * queries);
+    return uint32_t(std::min<uint64_t>(want, s->maxPairsLimit));
+}
+
+// One pair type's table (with its H limit in the state words) and element buffers.
+static void makeBroadphaseType(TinyNedoVulkanSolver* s, bool ee) {
+    uint32_t elements = std::max(ee ? s->E : s->F, 1u);
+    uint32_t queries = std::max(ee ? s->E : s->N, 1u);
+    VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBuf table = createBuf(s, (2u * s->hashTableSize + BP_STATE_WORDS) * 4u, SSBO);
+    float hlim = ee ? s->eeHLimit : s->vtHLimit;
+    std::memcpy(static_cast<uint32_t*>(table.mapped) + 2u * s->hashTableSize + BP_S_HLIM, &hlim, 4);
+    (ee ? s->bEeTable : s->bVtTable) = table;
+    (ee ? s->bEeCells : s->bVtCells) = createBuf(s, VkDeviceSize(elements) * 32u, SSBO);
+    (ee ? s->bEeElems : s->bVtElems) = createBuf(s, VkDeviceSize(elements) * 32u, SSBO);
+    (ee ? s->bEeRank : s->bVtRank) = createBuf(s, VkDeviceSize(elements) * 8u, SSBO);
+    (ee ? s->bEeQ : s->bVtQ) = createBuf(s, VkDeviceSize(queries) * 8u, SSBO);
+}
+
+static void writeStorageDescriptor(VkDevice dev, const ComputePipe& cp, uint32_t binding, const VkBuf& b) {
+    VkDescriptorBufferInfo dbi{b.buf, 0, b.size};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = cp.ds;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &dbi;
+    vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+}
+
+// After ensureEE or a grow replaced broadphase buffers: rebinds them, and drops the recorded step
+// command buffers that bound the old ones (they are recorded again on the next step). Only called
+// between steps; every step waits for its fence, so no command buffer is pending.
+static void bindBroadphaseBuffers(TinyNedoVulkanSolver* s) {
+    const VkBuf& ph = s->bBpPlaceholder;
+    auto ee = [&](const VkBuf& b) -> const VkBuf& { return s->eeReady ? b : ph; };
+    writeStorageDescriptor(s->dev, s->pBroadphase, 9, s->bVtPairs);
+    writeStorageDescriptor(s->dev, s->pBroadphase, 11, ee(s->bEePairs));
+    writeStorageDescriptor(s->dev, s->pBroadphase, 16, ee(s->bEeTable));
+    writeStorageDescriptor(s->dev, s->pBroadphase, 17, ee(s->bEeCells));
+    writeStorageDescriptor(s->dev, s->pBroadphase, 18, ee(s->bEeElems));
+    writeStorageDescriptor(s->dev, s->pBroadphase, 19, ee(s->bEeRank));
+    writeStorageDescriptor(s->dev, s->pBroadphase, 20, ee(s->bEeQ));
+    writeStorageDescriptor(s->dev, s->pDatTrunc, 3, s->bVtPairs);
+    writeStorageDescriptor(s->dev, s->pDatTrunc, 4, ee(s->bEePairs));
+    for (uint32_t m = 0; m < TINYNEDO_VK_MODE_COUNT; ++m) s->cachedSubsteps[m] = 0;
+}
+
+// Makes the EE structures on the first step with EE enabled, so a mesh that never enables EE
+// does not pay for them.
+static void ensureEE(TinyNedoVulkanSolver* s) {
+    if (s->eeReady || s->E == 0) return;
+    makeBroadphaseType(s, true);
+    s->maxEePairs = bpInitialCapacity(s, s->E);
+    s->bEePairs = createBuf(s, VkDeviceSize(s->maxEePairs) * 8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    s->eeReady = true;
+    bindBroadphaseBuffers(s);
+}
+
 static void initHistoryBuffers(TinyNedoVulkanSolver* s) {
     std::memset(s->bLastGrad.mapped, 0, s->N * 16);
     std::memset(s->bLastUpd.mapped, 0, s->N * 16);
@@ -1079,7 +1239,7 @@ static void initSolverResources(
     VK_CHECK(vkCreateCommandPool(s->dev, &cpci, nullptr, &s->cmdPool));
 
     VkDescriptorPoolSize dps[3] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 640},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
     };
@@ -1201,17 +1361,32 @@ static void initSolverResources(
     s->bSuperH    = createBuf(s, s->hasSuper ? s->S * 32 * 4 : 16, SSBO);
     s->bSuperOut  = createBuf(s, s->hasSuper ? s->S * 32 * 4 : 16, SSBO);
 
-    uint32_t totalPrims = std::max(s->F + s->E, 1u);
-    s->bHashHead   = createBuf(s, s->hashTableSize * 2u * 4u, SSBO);
-    s->bPrimNext   = createBuf(s, totalPrims * 4u, SSBO);
-    s->bPrimAabb   = createBuf(s, totalPrims * 2u * 16u, SSBO);
-    s->bVtPairs    = createBuf(s, s->maxVtPairs * 8, SSBO);
-    s->bEePairs    = createBuf(s, s->maxEePairs * 8, SSBO);
+    // Self-contact broadphase: a power of two of buckets, at least the inserted elements; pair
+    // buffers of BP_PAIRS_PER_ELEMENT pairs per query element (at least BP_MIN_PAIRS). The EE
+    // structures are made by ensureEE on the first step with EE enabled; until then a 16-byte
+    // placeholder is bound in their place (the passes that would read them do not run).
+    {
+        uint32_t t = 1024u;
+        while (t < s->F || t < s->E) t <<= 1u;
+        s->hashTableSize = t;
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(s->phys, &props);
+        s->maxPairsLimit = props.limits.maxStorageBufferRange / 8u;
+        s->blockSumStride = (std::max({s->hashTableSize, s->N, s->E, 1u}) + BP_SCAN_BLOCK - 1u) / BP_SCAN_BLOCK;
+        s->vtHLimit = bpHalfExtentLimit(restInit.data(), mesh->faces, 4, 3, s->F);
+        s->eeHLimit = bpHalfExtentLimit(restInit.data(), mesh->edges, 2, 2, s->E);
+    }
+    makeBroadphaseType(s, false);
+    s->maxVtPairs  = bpInitialCapacity(s, s->N);
+    s->bVtPairs    = createBuf(s, VkDeviceSize(s->maxVtPairs) * 8u, SSBO);
+    s->bBpPlaceholder = createBuf(s, 16, SSBO);
+    s->bBlockSums  = createBuf(s, 2u * s->blockSumStride * 4u, SSBO);
     s->bPairCounts = createBuf(s, 16, SSBO);
-    s->bIndirect   = createBuf(s, 32, SSBO | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    s->bIndirect   = createBuf(s, 128, SSBO | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
     s->bFracU32    = createBuf(s, s->N * 4, SSBO);
 
     s->bGrad      = createBuf(s, s->N * 16, SSBO);
+    s->bGradAcc   = createBuf(s, s->N * 32, SSBO);
     s->bRawGrad   = createBuf(s, s->N * 16, SSBO);
     s->bLastGrad  = createBuf(s, s->N * 16, SSBO);
     s->bLastUpd   = createBuf(s, s->N * 16, SSBO);
@@ -1251,32 +1426,37 @@ static void initSolverResources(
          S(4, s->bInertial), S(5, s->bCandidate), S(6, s->bPredDisp), S(7, s->bPinTargets)}, 0);
     s->pRigid = createComputePipe(s, dir + "/rigid_couple.spv",
         {U(0, s->bRigidParams), S(1, s->bRigidBodies), S(2, s->bRigidAcc), S(3, s->bPosCurr),
-         S(4, s->bCandidate), S(5, s->bVelCurr), S(6, s->bGrad)}, 16);
+         S(4, s->bCandidate), S(5, s->bVelCurr), S(6, s->bGradAcc)}, 16);
     s->pVoxelSdf = createComputePipe(s, dir + "/voxel_sdf.spv",
         {U(0, s->bVoxelParams), I(1, s->voxelView, s->voxelSampler), S(2, s->bPosCurr),
-         S(3, s->bCandidate), S(4, s->bVelCurr), S(5, s->bGrad)}, 16);
+         S(3, s->bCandidate), S(4, s->bVelCurr), S(5, s->bGradAcc)}, 16);
     s->pTear = createComputePipe(s, dir + "/tear_plastic.spv",
         {U(0, s->bTearParams), S(1, s->bPosCurr), S(2, s->bFaces), S(3, s->bFaceDm),
          S(4, s->bFaceArea), S(5, s->bHinges), S(6, s->bHingeW)}, 16);
     s->pRod = createComputePipe(s, dir + "/rod_grad.spv",
         {U(0, s->bRodParams), S(1, s->bRodSegs), S(2, s->bRodSegMeta), S(3, s->bRodBends),
-         S(4, s->bRodBendMeta), S(5, s->bCandidate), S(6, s->bVelCurr), S(7, s->bGrad),
+         S(4, s->bRodBendMeta), S(5, s->bCandidate), S(6, s->bVelCurr), S(7, s->bGradAcc),
          S(8, s->bPosCurr), S(9, s->bRibbonPos), S(10, s->bRibbonNorm)}, sizeof(RodPC));
     s->pVertexGrad = createComputePipe(s, dir + "/physics_vertex_grad.spv",
         {U(0, s->bSimParams), U(1, s->bCapSet), S(2, s->bPosCurr), S(3, s->bVelCurr),
-         S(4, s->bInertial), S(5, s->bCandidate), S(6, s->bGrad), S(7, s->bRestPos)}, 0);
+         S(4, s->bInertial), S(5, s->bCandidate), S(6, s->bGrad), S(7, s->bRestPos), S(8, s->bGradAcc)}, 0);
     s->pClothGrad = createComputePipe(s, dir + "/physics_cloth_grad.spv",
         {U(0, s->bSimParams), S(1, s->bFaces), S(2, s->bFaceDm), S(3, s->bFaceArea),
-         S(4, s->bHinges), S(5, s->bHingeW), S(6, s->bVelCurr), S(7, s->bCandidate), S(8, s->bGrad)}, 0);
+         S(4, s->bHinges), S(5, s->bHingeW), S(6, s->bVelCurr), S(7, s->bCandidate), S(8, s->bGradAcc)}, 0);
     s->pTetGrad = createComputePipe(s, dir + "/tet_grad.spv",
-        {S(0, s->bTets), S(1, s->bTetDmInv), S(2, s->bTetMat), S(3, s->bCandidate), S(4, s->bGrad)}, sizeof(uint32_t));
+        {S(0, s->bTets), S(1, s->bTetDmInv), S(2, s->bTetMat), S(3, s->bCandidate), S(4, s->bGradAcc)}, sizeof(uint32_t));
+    s->pGradResolve = createComputePipe(s, dir + "/grad_resolve.spv",
+        {S(0, s->bGrad), S(1, s->bGradAcc)}, sizeof(uint32_t));
+    // EE bindings: the placeholder until ensureEE (bindBroadphaseBuffers rewrites them).
+    const VkBuf& ph = s->bBpPlaceholder;
     s->pBroadphase = createComputePipe(s, dir + "/broadphase_contact.spv",
         {U(0, s->bSimParams), S(1, s->bFaces), S(2, s->bEdges), S(3, s->bRestPos), S(4, s->bPosCurr),
-         S(5, s->bCandidate), S(6, s->bGrad), S(7, s->bHashHead), S(8, s->bPrimNext),
-         S(9, s->bVtPairs), S(10, s->bPairCounts), S(11, s->bEePairs), S(12, s->bIndirect),
-         S(13, s->bPrimAabb)}, sizeof(uint32_t));
+         S(5, s->bCandidate), S(6, s->bGradAcc), S(7, s->bVtTable), S(8, s->bVtCells),
+         S(9, s->bVtPairs), S(10, s->bPairCounts), S(11, ph), S(12, s->bIndirect),
+         S(13, s->bVtElems), S(14, s->bVtRank), S(15, s->bVtQ), S(16, ph), S(17, ph), S(18, ph),
+         S(19, ph), S(20, ph), S(21, s->bBlockSums)}, sizeof(BroadPC));
     s->pDatTrunc = createComputePipe(s, dir + "/dat_truncate.spv",
-        {U(0, s->bDatParams), S(1, s->bFaces), S(2, s->bEdges), S(3, s->bVtPairs), S(4, s->bEePairs),
+        {U(0, s->bDatParams), S(1, s->bFaces), S(2, s->bEdges), S(3, s->bVtPairs), S(4, ph),
          S(5, s->bPairCounts), S(6, s->bCandidate), S(7, s->bPredDisp), S(8, s->bUpdOut), S(9, s->bFracU32)}, sizeof(uint32_t));
     s->pDatOps = createComputePipe(s, dir + "/dat_ops.spv",
         {U(0, s->bDatParams), U(1, s->bCapSet), S(2, s->bPosCurr), S(3, s->bVelCurr),
@@ -1356,6 +1536,7 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     destroyPipe(s->dev, s->pClothGrad);
     destroyPipe(s->dev, s->pTetGrad);
     destroyPipe(s->dev, s->pBroadphase);
+    destroyPipe(s->dev, s->pGradResolve);
     destroyPipe(s->dev, s->pDatTrunc);
     destroyPipe(s->dev, s->pDatOps);
     destroyPipe(s->dev, s->pFinishStep);
@@ -1426,9 +1607,11 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     destroyBuf(s->dev, s->bSuperAcc);
     destroyBuf(s->dev, s->bSuperH);
     destroyBuf(s->dev, s->bSuperOut);
-    destroyBuf(s->dev, s->bHashHead);
-    destroyBuf(s->dev, s->bPrimNext);
-    destroyBuf(s->dev, s->bPrimAabb);
+    for (VkBuf* b : {&s->bVtTable, &s->bVtCells, &s->bVtElems, &s->bVtRank, &s->bVtQ,
+                     &s->bEeTable, &s->bEeCells, &s->bEeElems, &s->bEeRank, &s->bEeQ,
+                     &s->bBlockSums, &s->bBpPlaceholder, &s->bGradAcc}) {
+        destroyBuf(s->dev, *b);
+    }
     destroyBuf(s->dev, s->bVtPairs);
     destroyBuf(s->dev, s->bEePairs);
     destroyBuf(s->dev, s->bPairCounts);
@@ -1723,6 +1906,7 @@ double tinynedo_vulkan_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanStepPar
     if (p->use_voxel_sdf && s->voxelSdfRes > 0) flags |= 4u;
     if ((p->enable_tear || p->enable_plastic) && s->F > 0) flags |= 8u;
     if (p->use_rods && (s->numRodSegs > 0 || s->numRodBends > 0)) flags |= 16u;
+    if (flags & 1u) ensureEE(s);
 
     fillStepUniforms(s, p, sub_dt);
 
@@ -1744,6 +1928,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
     if (p->use_voxel_sdf && s->voxelSdfRes > 0) flags |= 4u;
     if ((p->enable_tear || p->enable_plastic) && s->F > 0) flags |= 8u;
     if (p->use_rods && (s->numRodSegs > 0 || s->numRodBends > 0)) flags |= 16u;
+    if (flags & 1u) ensureEE(s);
     fillStepUniforms(s, p, sub_dt);
 
     // Allocate temporary query pool and command buffer
@@ -1779,16 +1964,12 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
     uint32_t gF  = (s->F + 63u) / 64u;
     uint32_t gH  = (s->H + 63u) / 64u;
     uint32_t gFH = (std::max(s->F, s->H) + 63u) / 64u;
-    uint32_t gE  = (s->E + 63u) / 64u;
     uint32_t gT  = (s->T + 63u) / 64u;
     uint32_t gVW = (s->N * 32u + 63u) / 64u;
-    uint32_t gHT = (s->hashTableSize + 63u) / 64u;
     uint32_t gRod = (std::max(s->numRodSegs, s->numRodBends) + 63u) / 64u;
     NedoPC npc{s->N, s->reduceParts, s->C, 0u};
 
     uint32_t opPred = 0u, opAccept = 1u;
-    uint32_t bpClear = 0u, bpInsF = 1u, bpQryVT = 2u, bpInsE = 4u, bpQryEE = 5u;
-    uint32_t bpGradVT = 6u, bpGradEE = 7u, bpIndir = 8u;
     uint32_t dtInit = 0u, dtVtPred = 1u, dtEePred = 2u, dtVtUpd = 3u, dtEeUpd = 4u;
     uint32_t rClear[4] = {0u, 0, 0, 0}, rCouple[4] = {1u, 0, 0, 0}, rProj[4] = {2u, 0, 0, 0}, rInt[4] = {3u, 0, 0, 0};
     uint32_t vGrad[4] = {0u, 0, 0, 0}, vProj[4] = {1u, 0, 0, 0};
@@ -1807,16 +1988,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
         uint32_t q1 = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         spans.push_back({q0, q1, &out_prof->prepare_pred_ms});
 
-        if (s->F > 0) {
-            cmdDispatch(cmd, s->pBroadphase, gHT, &bpClear, sizeof(bpClear)); cmdBarrier(cmd);
-            cmdDispatch(cmd, s->pBroadphase, gF,  &bpInsF,  sizeof(bpInsF));
-            if (doEE) cmdDispatch(cmd, s->pBroadphase, gE, &bpInsE, sizeof(bpInsE));
-            cmdBarrier(cmd);
-            cmdDispatch(cmd, s->pBroadphase, gV,  &bpQryVT, sizeof(bpQryVT));
-            if (doEE) cmdDispatch(cmd, s->pBroadphase, gE, &bpQryEE, sizeof(bpQryEE));
-            cmdBarrier(cmd);
-            cmdDispatch(cmd, s->pBroadphase, 1u, &bpIndir, sizeof(bpIndir)); cmdIndirectBarrier(cmd);
-        }
+        if (s->F > 0) recordBroadphase(s, cmd, doEE);
         uint32_t q2 = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         spans.push_back({q1, q2, &out_prof->broadphase_ms});
 
@@ -1845,8 +2017,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
             spans.push_back({b, c, &out_prof->cloth_tet_rod_ms});
 
             if (s->F > 0) {
-                cmdDispatchIndirect(cmd, s->pBroadphase, s->bIndirect.buf, 0, &bpGradVT, sizeof(bpGradVT));
-                if (doEE) cmdDispatchIndirect(cmd, s->pBroadphase, s->bIndirect.buf, 16, &bpGradEE, sizeof(bpGradEE));
+                recordContactGrad(s, cmd, doEE);
                 cmdBarrier(cmd);
             }
             if (doRigid) {
@@ -1855,6 +2026,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
                 cmdDispatch(cmd, s->pRigid, gV, rCouple, sizeof(rCouple)); cmdBarrier(cmd);
             }
             if (doVoxel) { cmdDispatch(cmd, s->pVoxelSdf, gV, vGrad, sizeof(vGrad)); cmdBarrier(cmd); }
+            recordGradResolve(s, cmd); cmdBarrier(cmd);
             uint32_t d = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             spans.push_back({c, d, &out_prof->contact_grad_ms});
 
@@ -1949,6 +2121,69 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
 
     vkFreeCommandBuffers(s->dev, s->cmdPool, 1, &cmd);
     vkDestroyQueryPool(s->dev, qp, nullptr);
+}
+
+static uint64_t broadphaseBytes(const TinyNedoVulkanSolver* s) {
+    uint64_t n = 0;
+    for (const VkBuf* b : {&s->bVtTable, &s->bVtCells, &s->bVtElems, &s->bVtRank, &s->bVtQ,
+                           &s->bEeTable, &s->bEeCells, &s->bEeElems, &s->bEeRank, &s->bEeQ,
+                           &s->bBlockSums, &s->bBpPlaceholder, &s->bVtPairs, &s->bEePairs,
+                           &s->bPairCounts, &s->bIndirect}) {
+        n += b->size;
+    }
+    return n;
+}
+
+static void readPairStats(const VkBuf& table, uint32_t stateOffset, uint32_t capacity, TinyNedoVulkanPairStats* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->capacity = capacity;
+    if (!table.mapped) return;
+    const uint32_t* st = static_cast<const uint32_t*>(table.mapped) + stateOffset;
+    out->max_total = st[BP_S_MAX_TOTAL];
+    out->overflows = st[BP_S_OVERFLOWS];
+    out->broadphases = st[BP_S_BROADPHASES];
+    std::memcpy(&out->max_half_extent, &st[BP_S_MAX_H], 4);
+    std::memcpy(&out->half_extent_limit, &st[BP_S_HLIM], 4);
+    out->over_limit = st[BP_S_H_CAPPED];
+}
+
+void tinynedo_vulkan_read_broadphase_stats(TinyNedoVulkanSolver* s, TinyNedoVulkanBroadphaseStats* out) {
+    std::memset(out, 0, sizeof(*out));
+    if (!s) return;
+    vkQueueWaitIdle(s->queue);
+    out->table_size = s->hashTableSize;
+    out->bytes = broadphaseBytes(s);
+    readPairStats(s->bVtTable, 2u * s->hashTableSize, s->maxVtPairs, &out->vt);
+    if (s->eeReady) readPairStats(s->bEeTable, 2u * s->hashTableSize, s->maxEePairs, &out->ee);
+}
+
+int tinynedo_vulkan_grow_broadphase(TinyNedoVulkanSolver* s) {
+    if (!s) return 0;
+    TinyNedoVulkanBroadphaseStats st;
+    tinynedo_vulkan_read_broadphase_stats(s, &st);
+    auto target = [&](const TinyNedoVulkanPairStats& p) -> uint32_t {
+        if (p.overflows == 0 && double(p.max_total) <= BP_GROW_THRESHOLD * double(p.capacity)) return 0;
+        uint64_t want = std::min<uint64_t>(s->maxPairsLimit, 2ull * p.max_total);
+        return want > p.capacity ? uint32_t(want) : 0u;
+    };
+    bool grew = false;
+    VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (uint32_t vt = target(st.vt)) {
+        destroyBuf(s->dev, s->bVtPairs);
+        s->maxVtPairs = vt;
+        s->bVtPairs = createBuf(s, VkDeviceSize(vt) * 8u, SSBO);
+        grew = true;
+    }
+    if (s->eeReady) {
+        if (uint32_t ee = target(st.ee)) {
+            destroyBuf(s->dev, s->bEePairs);
+            s->maxEePairs = ee;
+            s->bEePairs = createBuf(s, VkDeviceSize(ee) * 8u, SSBO);
+            grew = true;
+        }
+    }
+    if (grew) bindBroadphaseBuffers(s);
+    return grew ? 1 : 0;
 }
 
 void tinynedo_vulkan_eval_grad_only(TinyNedoVulkanSolver* s, const TinyNedoVulkanStepParams* p, float* grad_out) {
