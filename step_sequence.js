@@ -12,6 +12,7 @@
  *   iterations × (
  *     [broadphase every `broadphaseEvery` iterations]
  *     vertex, elastic and tet gradients → [afterElastic] → VT and EE contact → [afterContact]
+ *     → resolve (adds the fixed-point scatter sum to the vertex term)
  *     Tiny-NeDO V-cycle (super level when supers > 0)
  *     DAT on the update → [afterApply] → commit step scale )
  *   finish → [afterSubstep]
@@ -30,7 +31,7 @@ export const STEP_STAGES = Object.freeze([
   "prepare",
   "hashClear", "hashInsert", "hashQuery", "hashClearEE", "hashInsertEE", "hashQueryEE", "buildIndirect",
   "datInit", "datVtPred", "datEePred", "datApplyPred",
-  "vertexGrad", "elasticGrad", "tetElastic", "vtContactGrad", "eeContactGrad",
+  "vertexGrad", "elasticGrad", "tetElastic", "vtContactGrad", "eeContactGrad", "gradResolve",
   "nedoReduce", "nedoEncode", "nedoRestrict", "nedoCoarse1",
   "superClear", "superRestrict", "superHop1", "superHop2", "superProlong",
   "nedoCoarse2", "nedoProlong", "nedoUpdate", "nedoFinish",
@@ -133,6 +134,10 @@ export function encodeSubsteps(pass, stages, plan, hooks = {}) {
       if (faces > 0) runIndirect("vtContactGrad", VT_ARGS);
       if (enableEE) runIndirect("eeContactGrad", EE_ARGS);
       hook("afterContact");
+      // Elastic, tet and contact gradients go into an order-independent fixed-point
+      // accumulator (physics_grad.wgsl); this adds it to the vertex term. A hook before this
+      // point may add to the accumulator too.
+      run("gradResolve", wgV);
 
       run("nedoReduce", wgV);
       run("nedoEncode", wgV);

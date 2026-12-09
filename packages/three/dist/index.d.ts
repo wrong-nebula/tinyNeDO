@@ -13,7 +13,7 @@ type StepStageName =
   | "prepare"
   | "hashClear" | "hashInsert" | "hashQuery" | "hashClearEE" | "hashInsertEE" | "hashQueryEE" | "buildIndirect"
   | "datInit" | "datVtPred" | "datEePred" | "datApplyPred"
-  | "vertexGrad" | "elasticGrad" | "tetElastic" | "vtContactGrad" | "eeContactGrad"
+  | "vertexGrad" | "elasticGrad" | "tetElastic" | "vtContactGrad" | "eeContactGrad" | "gradResolve"
   | "nedoReduce" | "nedoEncode" | "nedoRestrict" | "nedoCoarse1"
   | "superClear" | "superRestrict" | "superHop1" | "superHop2" | "superProlong"
   | "nedoCoarse2" | "nedoProlong" | "nedoUpdate" | "nedoFinish"
@@ -173,6 +173,8 @@ export declare class TinyNedoWebGPUSolver {
   readonly inertialBuf: GPUBuffer;
   readonly candidateBuf: GPUBuffer;
   readonly gradBuf: GPUBuffer;
+  /** 64-bit fixed-point scatter accumulator, 8 u32 per vertex (physics_grad.wgsl, grad_fix_add). */
+  readonly gradAccBuf: GPUBuffer;
   readonly rawGradBuf: GPUBuffer;
   readonly lastGradBuf: GPUBuffer;
   readonly lastUpdateBuf: GPUBuffer;
@@ -185,6 +187,7 @@ export declare class TinyNedoWebGPUSolver {
   private bgs;
   private pPrepare;
   private pVertexGrad;
+  private pGradResolve;
   private pElasticGrad;
   private pTetElastic;
   private pHashClear;

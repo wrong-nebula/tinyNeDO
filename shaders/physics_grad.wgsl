@@ -9,6 +9,13 @@
 //   - Stable Neo-Hookean + Anisotropic Warp/Weft membrane + dihedral hinge bending
 //   - Directional wind + aerodynamic lift & drag per triangle
 //   - Zero-readback Spatial-Hash Broadphase for BOTH VT & EE with indirect GPU dispatch
+//
+// Gradient accumulation is order-independent: vertex_grad_sdf writes each vertex's own
+// term to `grad_u32` (f32 bits) and clears its fixed-point accumulator; every scatter
+// (elastic faces and hinges, tets in tet_grad.wgsl, VT and EE contact) adds into
+// `grad_acc` as 64-bit fixed point (2^-32 units) built from two u32 atomics with an
+// explicit carry; grad_resolve then adds the exact sum to the vertex term. Integer
+// addition is associative, so the result does not depend on thread scheduling.
 // ============================================================================
 
 struct SimParams {
@@ -77,6 +84,8 @@ struct CapsuleSet {
 @group(1) @binding(3) var<storage, read_write> candidate: array<vec4<f32>>;
 @group(1) @binding(4) var<storage, read_write> grad_u32: array<atomic<u32>>;
 @group(1) @binding(5) var<storage, read_write> pred_disp: array<vec4<f32>>;
+// 8 u32 per vertex: lo.x, lo.y, lo.z, flags, hi.x, hi.y, hi.z, unused (see grad_fix_add)
+@group(1) @binding(6) var<storage, read_write> grad_acc: array<atomic<u32>>;
 
 // Group 2: Zero-readback self-contact broadphase (VT + EE)
 @group(2) @binding(0) var<storage, read_write> hash_head: array<atomic<u32>>;
@@ -89,22 +98,56 @@ struct CapsuleSet {
 @group(3) @binding(0) var<uniform> cap_set: CapsuleSet;
 @group(3) @binding(1) var<storage, read> pin_targets: array<vec4<f32>>; // xyz = target, w > 0.5 active
 
-fn atomicAddF32(idx: u32, delta: f32) {
-    if (delta == 0.0) { return; }
-    var old_bits = atomicLoad(&grad_u32[idx]);
-    loop {
-        let new_bits = bitcast<u32>(bitcast<f32>(old_bits) + delta);
-        let res = atomicCompareExchangeWeak(&grad_u32[idx], old_bits, new_bits);
-        if (res.exchanged) { break; }
-        old_bits = res.old_value;
+// Largest |contribution| the accumulator takes (2^24). The integer part of a sum lives in a
+// 32-bit word, so up to 127 contributions per vertex component cannot overflow it. A
+// larger or non-finite contribution sets the vertex's flag word instead, and grad_resolve
+// turns its gradient into NaN, as a float sum would have.
+const GRAD_FIX_LIMIT: f32 = 16777216.0;
+
+// Add round(c * 2^32) to the 64-bit two's-complement accumulator (hi, lo) of one
+// component. `word` is v * 8 + component. The low word's atomicAdd returns the old value,
+// which tells this thread whether its addition wrapped; the carry goes into the high word
+// with the high part. The number of wraps depends only on the total, not on the order,
+// so the final (hi, lo) is the exact sum whatever the schedule.
+fn grad_fix_add(word: u32, c: f32) {
+    if (c == 0.0) { return; }
+    let m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT)) {
+        atomicOr(&grad_acc[(word & ~7u) + 3u], 1u);
+        return;
     }
+    // m = hm + frac, both exact; frac * 2^32 < 2^32 and needs rounding only below 2^-8.
+    let hm = floor(m);
+    var lo = u32(round((m - hm) * 4294967296.0));
+    var hi = u32(hm);
+    if (c < 0.0) {
+        hi = ~hi + select(0u, 1u, lo == 0u);
+        lo = 0u - lo;
+    }
+    let old = atomicAdd(&grad_acc[word], lo);
+    let dh = hi + select(0u, 1u, old > ~lo); // carry iff old + lo wrapped past 2^32
+    if (dh != 0u) { atomicAdd(&grad_acc[word + 4u], dh); }
 }
 
 fn add_grad_vec3(v_idx: u32, g: vec3<f32>) {
-    let base = v_idx * 4u;
-    atomicAddF32(base + 0u, g.x);
-    atomicAddF32(base + 1u, g.y);
-    atomicAddF32(base + 2u, g.z);
+    let base = v_idx * 8u;
+    grad_fix_add(base + 0u, g.x);
+    grad_fix_add(base + 1u, g.y);
+    grad_fix_add(base + 2u, g.z);
+}
+
+// The 64-bit fixed-point value (hi, lo) in units of 2^-32, as f32. Exact below 1.0 in
+// magnitude (one rounding of the 32-bit fraction), within one ulp above.
+fn grad_fix_to_f32(hi: u32, lo: u32) -> f32 {
+    let neg = (hi & 0x80000000u) != 0u;
+    var h = hi;
+    var l = lo;
+    if (neg) {
+        h = ~hi + select(0u, 1u, lo == 0u);
+        l = 0u - lo;
+    }
+    let r = f32(h) + f32(l) * (1.0 / 4294967296.0);
+    return select(r, -r, neg);
 }
 
 fn eval_contact_and_friction(
@@ -326,6 +369,32 @@ fn vertex_grad_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicStore(&grad_u32[base + 1u], bitcast<u32>(g.y));
     atomicStore(&grad_u32[base + 2u], bitcast<u32>(g.z));
     atomicStore(&grad_u32[base + 3u], bitcast<u32>(pinned_f));
+
+    // Start this iteration's scatter sum (grad_fix_add) from zero.
+    for (var w: u32 = 0u; w < 8u; w++) {
+        atomicStore(&grad_acc[i * 8u + w], 0u);
+    }
+}
+
+// ============================================================================
+// 2b. grad_resolve — add the fixed-point scatter sum to the vertex term
+// ============================================================================
+// Runs after every scatter of the iteration (elastic, tets, VT and EE contact). One f32
+// addition per component in a fixed order, so the gradient is bit-reproducible.
+@compute @workgroup_size(64)
+fn grad_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= sim.num_verts) { return; }
+    let a = i * 8u;
+    let b = i * 4u;
+    let flags = atomicLoad(&grad_acc[a + 3u]);
+    // A quiet NaN, built at run time (WGSL rejects NaN constants).
+    let nan_bits = 0x7fc00000u | (flags & 0u);
+    for (var c: u32 = 0u; c < 3u; c++) {
+        let s = grad_fix_to_f32(atomicLoad(&grad_acc[a + 4u + c]), atomicLoad(&grad_acc[a + c]));
+        let g = bitcast<f32>(atomicLoad(&grad_u32[b + c])) + s;
+        atomicStore(&grad_u32[b + c], select(bitcast<u32>(g), nan_bits, flags != 0u));
+    }
 }
 
 // ============================================================================

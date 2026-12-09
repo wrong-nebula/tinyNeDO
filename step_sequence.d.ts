@@ -7,7 +7,7 @@ export type StepStageName =
   | "prepare"
   | "hashClear" | "hashInsert" | "hashQuery" | "hashClearEE" | "hashInsertEE" | "hashQueryEE" | "buildIndirect"
   | "datInit" | "datVtPred" | "datEePred" | "datApplyPred"
-  | "vertexGrad" | "elasticGrad" | "tetElastic" | "vtContactGrad" | "eeContactGrad"
+  | "vertexGrad" | "elasticGrad" | "tetElastic" | "vtContactGrad" | "eeContactGrad" | "gradResolve"
   | "nedoReduce" | "nedoEncode" | "nedoRestrict" | "nedoCoarse1"
   | "superClear" | "superRestrict" | "superHop1" | "superHop2" | "superProlong"
   | "nedoCoarse2" | "nedoProlong" | "nedoUpdate" | "nedoFinish"

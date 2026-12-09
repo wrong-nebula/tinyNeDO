@@ -109,6 +109,8 @@ export class TinyNedoWebGPUSolver {
     this.inertialBuf = mkBuf(mesh.positions, S);
     this.candidateBuf = mkBuf(mesh.positions, S);
     this.gradBuf = mkBuf(N * 16, S);
+    // Order-independent scatter sum: 64-bit fixed point per component (physics_grad.wgsl).
+    this.gradAccBuf = mkBuf(N * 32, S);
     this.rawGradBuf = mkBuf(N * 16, S);
     this.lastGradBuf = mkBuf(N * 16, S);
     this.lastUpdateBuf = mkBuf(N * 16, S);
@@ -174,6 +176,7 @@ export class TinyNedoWebGPUSolver {
 
     this.pPrepare = cp(mPhys, "prepare_step");
     this.pVertexGrad = cp(mPhys, "vertex_grad_sdf");
+    this.pGradResolve = cp(mPhys, "grad_resolve");
     this.pElasticGrad = cp(mPhys, "cloth_elastic_grad");
     this.pTetElastic = cp(mTet, "tet_elastic_grad");
     this.pHashClear = cp(mPhys, "hash_clear");
@@ -258,26 +261,30 @@ export class TinyNedoWebGPUSolver {
       ],
       vertexGrad: [
         bgAuto(this.pVertexGrad, 0, [[0, this.simUniformBuf], [7, restPosBuf]]),
-        bgAuto(this.pVertexGrad, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pVertexGrad, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [4, this.gradBuf], [6, this.gradAccBuf]]),
         bgAuto(this.pVertexGrad, 2, []),
         bgAuto(this.pVertexGrad, 3, [[0, this.capSetBuf]]),
       ],
       elasticGrad: [
         bgAuto(this.pElasticGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [2, dmBuf], [3, areaBuf], [4, hingesBuf], [5, hingeWBuf]]),
-        bgAuto(this.pElasticGrad, 1, [[1, this.velCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pElasticGrad, 1, [[1, this.velCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
       ],
       tetElastic: [
-        bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, tetsBuf], [2, tetDmBuf], [3, tetMatBuf], [4, this.candidateBuf], [5, this.gradBuf]]),
+        bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, tetsBuf], [2, tetDmBuf], [3, tetMatBuf], [4, this.candidateBuf], [5, this.gradAccBuf]]),
       ],
       vtContactGrad: [
         bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
-        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
         bgAuto(this.pVtContactGrad, 2, [[2, vtPairsBuf], [3, pairCountsBuf]]),
       ],
       eeContactGrad: [
         bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, edgesBuf]]),
-        bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
         bgAuto(this.pEeContactGrad, 2, [[3, pairCountsBuf], [4, eePairsBuf]]),
+      ],
+      gradResolve: [
+        bgAuto(this.pGradResolve, 0, [[0, this.simUniformBuf]]),
+        bgAuto(this.pGradResolve, 1, [[4, this.gradBuf], [6, this.gradAccBuf]]),
       ],
       nedoReduce: [
         bgAuto(this.pNedoReduce, 0, [[0, this.nedoUniformBuf]]),
@@ -518,6 +525,7 @@ export class TinyNedoWebGPUSolver {
       tetElastic: [this.pTetElastic, b.tetElastic],
       vtContactGrad: [this.pVtContactGrad, b.vtContactGrad],
       eeContactGrad: [this.pEeContactGrad, b.eeContactGrad],
+      gradResolve: [this.pGradResolve, b.gradResolve],
       nedoReduce: [this.pNedoReduce, b.nedoReduce],
       nedoEncode: [this.pNedoEncode, b.nedoEncode],
       nedoRestrict: [this.pNedoRestrict, b.nedoRestrict],

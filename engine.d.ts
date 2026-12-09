@@ -135,6 +135,8 @@ export declare class TinyNedoWebGPUSolver {
   readonly inertialBuf: GPUBuffer;
   readonly candidateBuf: GPUBuffer;
   readonly gradBuf: GPUBuffer;
+  /** 64-bit fixed-point scatter accumulator, 8 u32 per vertex (physics_grad.wgsl, grad_fix_add). */
+  readonly gradAccBuf: GPUBuffer;
   readonly rawGradBuf: GPUBuffer;
   readonly lastGradBuf: GPUBuffer;
   readonly lastUpdateBuf: GPUBuffer;
@@ -147,6 +149,7 @@ export declare class TinyNedoWebGPUSolver {
   private bgs;
   private pPrepare;
   private pVertexGrad;
+  private pGradResolve;
   private pElasticGrad;
   private pTetElastic;
   private pHashClear;

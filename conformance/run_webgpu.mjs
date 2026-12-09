@@ -219,6 +219,7 @@ async function kernelGrad(device, s, pack, opts) {
       run(s.pElasticGrad, s.bgs.elasticGrad, Math.ceil(Math.max(s.numFaces, s.numHinges, 1) / 64));
     }
     if (s.numTets > 0) run(s.pTetElastic, s.bgs.tetElastic, Math.ceil(s.numTets / 64));
+    run(s.pGradResolve, s.bgs.gradResolve, Math.ceil(N / 64));
   });
   return readBuffer(device, s.gradBuf, N * 4);
 }

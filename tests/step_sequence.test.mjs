@@ -38,7 +38,7 @@ test("one substep with everything on runs every stage once, in order", () => {
   const broadphase = ["hashClear", "hashInsert", "hashQuery", "hashClearEE", "hashInsertEE", "hashQueryEE", "buildIndirect"];
   assert.deepEqual(names, [
     "prepare", ...broadphase, "datInit", "datVtPred", "datEePred", "datApplyPred",
-    ...broadphase, "vertexGrad", "elasticGrad", "tetElastic", "vtContactGrad", "eeContactGrad",
+    ...broadphase, "vertexGrad", "elasticGrad", "tetElastic", "vtContactGrad", "eeContactGrad", "gradResolve",
     "nedoReduce", "nedoEncode", "nedoRestrict", "nedoCoarse1",
     "superClear", "superRestrict", "superHop1", "superHop2", "superProlong",
     "nedoCoarse2", "nedoProlong", "nedoUpdate", "nedoFinish",
@@ -103,7 +103,7 @@ test("hooks run at their points, once per substep or per iteration", () => {
   assert.equal(after("afterElastic"), "tetElastic");
   assert.equal(before("afterElastic"), "vtContactGrad");
   assert.equal(after("afterContact"), "eeContactGrad");
-  assert.equal(before("afterContact"), "nedoReduce");
+  assert.equal(before("afterContact"), "gradResolve");
   assert.equal(after("afterApply"), "datApply");
   assert.equal(before("afterApply"), "datCommitScale");
   assert.equal(after("afterSubstep"), "finishStep");
