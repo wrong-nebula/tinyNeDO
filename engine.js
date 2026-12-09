@@ -147,7 +147,6 @@ export class TinyNedoWebGPUSolver {
     this.broadphase = new Broadphase(device, createBroadphasePipelines(device, mPhys),
       { verts: N, faces: F, edges: E, faceIdx: mesh.faces, edgeIdx: mesh.edges, restPos },
       { pairsPerElement: opts.pairsPerElement });
-    const { vtPairs: vtPairsBuf, eePairs: eePairsBuf, pairCounts: pairCountsBuf } = this.broadphase;
     this.indirectBuf = this.broadphase.indirect;
     const mTet = device.createShaderModule({ code: shaders.tet });
     const mNedo = device.createShaderModule({ code: shaders.nedo });
@@ -219,16 +218,6 @@ export class TinyNedoWebGPUSolver {
       tetElastic: [
         bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, tetsBuf], [2, tetDmBuf], [3, tetMatBuf], [4, this.candidateBuf], [5, this.gradAccBuf]]),
       ],
-      vtContactGrad: [
-        bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
-        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
-        bgAuto(this.pVtContactGrad, 2, [[2, vtPairsBuf], [3, pairCountsBuf]]),
-      ],
-      eeContactGrad: [
-        bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, edgesBuf]]),
-        bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
-        bgAuto(this.pEeContactGrad, 2, [[3, pairCountsBuf], [4, eePairsBuf]]),
-      ],
       gradResolve: [
         bgAuto(this.pGradResolve, 0, [[0, this.simUniformBuf]]),
         bgAuto(this.pGradResolve, 1, [[4, this.gradBuf], [6, this.gradAccBuf]]),
@@ -277,22 +266,6 @@ export class TinyNedoWebGPUSolver {
         bgAuto(this.pDatInit, 0, [[0, this.datUniformBuf]]),
         bgAuto(this.pDatInit, 1, [[8, fracU32Buf]]),
       ],
-      datVtPred: [
-        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, vtPairsBuf], [3, pairCountsBuf]]),
-        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, predDispBuf], [8, fracU32Buf]]),
-      ],
-      datEePred: [
-        bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, pairCountsBuf], [4, edgesBuf], [5, eePairsBuf]]),
-        bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, predDispBuf], [8, fracU32Buf]]),
-      ],
-      datVt: [
-        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, vtPairsBuf], [3, pairCountsBuf]]),
-        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, fracU32Buf]]),
-      ],
-      datEe: [
-        bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, pairCountsBuf], [4, edgesBuf], [5, eePairsBuf]]),
-        bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, fracU32Buf]]),
-      ],
       datApplyPred: [
         bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
         bgAuto(this.pDatApplyPred, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, predDispBuf], [8, fracU32Buf]]),
@@ -333,6 +306,51 @@ export class TinyNedoWebGPUSolver {
         bgAuto(this.pSuperProlong, 1, [[0, coarseHBuf], [3, superOutBuf]]),
       ];
     }
+
+    this.pairPassBufs = { edges: edgesBuf, predDisp: predDispBuf, frac: fracU32Buf };
+    this.bindPairPasses();
+  }
+
+  /**
+   * Bind groups of the passes that read the contact pairs. The broadphase replaces its pair
+   * buffers when it makes the EE structures or grows (broadphase.js), and its version tells.
+   */
+  bindPairPasses() {
+    const d = this.device, bp = this.broadphase, { edges, predDisp, frac } = this.pairPassBufs;
+    const bgAuto = (pipe, group, pairs) => d.createBindGroup({
+      layout: pipe.getBindGroupLayout(group),
+      entries: pairs.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+    });
+    const counts = bp.pairCounts;
+    const datVt = (target) => [
+      bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, bp.vtPairs], [3, counts]]),
+      bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, target], [8, frac]]),
+    ];
+    Object.assign(this.bgs, {
+      vtContactGrad: [
+        bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
+        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
+        bgAuto(this.pVtContactGrad, 2, [[2, bp.vtPairs], [3, counts]]),
+      ],
+      datVtPred: datVt(predDisp),
+      datVt: datVt(this.updateOutBuf),
+    });
+    if (bp.eePairs) {
+      const datEe = (target) => [
+        bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, counts], [4, edges], [5, bp.eePairs]]),
+        bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, target], [8, frac]]),
+      ];
+      Object.assign(this.bgs, {
+        eeContactGrad: [
+          bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, edges]]),
+          bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
+          bgAuto(this.pEeContactGrad, 2, [[3, counts], [4, bp.eePairs]]),
+        ],
+        datEePred: datEe(predDisp),
+        datEe: datEe(this.updateOutBuf),
+      });
+    }
+    this.bpVersion = bp.version;
   }
 
   setCapsules(capsules) {
@@ -492,6 +510,8 @@ export class TinyNedoWebGPUSolver {
 
   encodeStep(encoder, opts = {}) {
     if (opts.capsules) this.setCapsules(opts.capsules);
+    if (this.eeEnabled(opts)) this.broadphase.ensureEE();
+    if (this.bpVersion !== this.broadphase.version) this.bindPairPasses();
     const { sim, dat } = this.packStepUniforms(opts);
     this.device.queue.writeBuffer(this.simUniformBuf, 0, sim);
     this.device.queue.writeBuffer(this.datUniformBuf, 0, dat);
@@ -510,5 +530,13 @@ export class TinyNedoWebGPUSolver {
   /** Broadphase statistics so far (Broadphase.readStats in broadphase.js); does not stall the steps. */
   readBroadphaseStats() {
     return this.broadphase.readStats();
+  }
+
+  /**
+   * Enlarges the pair buffers that overflowed or came close (Broadphase.grow in broadphase.js).
+   * Call it between scenes: the next step uses the new buffers.
+   */
+  growBroadphase() {
+    return this.broadphase.grow();
   }
 }

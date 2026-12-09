@@ -1303,9 +1303,8 @@ class TinyNedoDemo {
     this.broadphase?.destroy();
     this.broadphase = new Broadphase(this.device, this.bpPipelines,
       { verts: mesh.N, faces: mesh.F, edges: mesh.E, faceIdx: mesh.faces, edgeIdx: mesh.edges, restPos: mesh.restPos });
-    this.vtPairsBuf = this.broadphase.vtPairs;
-    this.eePairsBuf = this.broadphase.eePairs;
-    this.pairCountsBuf = this.broadphase.pairCounts;
+    this.bpGrowFrame = 0;
+    this.bpGrowing = false;
     this.indirectBuf = this.broadphase.indirect;
     this.fracU32Buf = this._mkBuf(mesh.N * 4, S);
     this.stagingPosBuf = this.device.createBuffer({
@@ -1360,16 +1359,6 @@ class TinyNedoDemo {
       tetElastic: [
         bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, this.tetsBuf], [2, this.tetDmBuf], [3, this.tetMatBuf], [4, this.candidateBuf], [5, this.gradAccBuf]]),
       ],
-      vtContactGrad: [
-        bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
-        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
-        bgAuto(this.pVtContactGrad, 2, [[2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
-      ],
-      eeContactGrad: [
-        bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
-        bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
-        bgAuto(this.pEeContactGrad, 2, [[3, this.pairCountsBuf], [4, this.eePairsBuf]]),
-      ],
       gradResolve: [
         bgAuto(this.pGradResolve, 0, [[0, this.simUniformBuf]]),
         bgAuto(this.pGradResolve, 1, [[4, this.gradBuf], [6, this.gradAccBuf]]),
@@ -1417,14 +1406,6 @@ class TinyNedoDemo {
       datInit: [
         bgAuto(this.pDatInit, 0, [[0, this.datUniformBuf]]),
         bgAuto(this.pDatInit, 1, [[8, this.fracU32Buf]]),
-      ],
-      datVtTrunc: [
-        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
-        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
-      ],
-      datEeTrunc: [
-        bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, this.pairCountsBuf], [4, this.edgesBuf], [5, this.eePairsBuf]]),
-        bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
       ],
       datApplyPred: [
         bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
@@ -1518,6 +1499,7 @@ class TinyNedoDemo {
         bgAuto(this.pRodRibbons, 1, [[0, this.ribbonUniformBuf], [1, this.posCurrBuf], [2, this.ribbonPosBuf], [3, this.ribbonNormBuf]]),
       ],
     };
+    this.bindPairPasses();
 
     this.bgRendCoarse = bgExplicit(this.bglRend, [this.camUniformBuf, this.posCurrBuf, this.coarseNormBuf, this.coarseMetaBuf, this.areaBuf, this.rigidBodiesBuf]);
     this.bgRendFine = bgExplicit(this.bglRend, [this.camUniformBuf, this.finePosBuf, this.fineNormBuf, this.fineMetaBuf, this.areaBuf, this.rigidBodiesBuf]);
@@ -1719,6 +1701,57 @@ class TinyNedoDemo {
     });
   }
 
+  /**
+   * Bind groups of the passes that read the contact pairs. The broadphase replaces its pair
+   * buffers when it makes the EE structures or grows (broadphase.js), and its version tells.
+   */
+  bindPairPasses() {
+    const bp = this.broadphase;
+    const bgAuto = (pipe, group, pairs) => this.device.createBindGroup({
+      layout: pipe.getBindGroupLayout(group),
+      entries: pairs.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+    });
+    Object.assign(this.bgs, {
+      vtContactGrad: [
+        bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
+        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
+        bgAuto(this.pVtContactGrad, 2, [[2, bp.vtPairs], [3, bp.pairCounts]]),
+      ],
+      datVtTrunc: [
+        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, bp.vtPairs], [3, bp.pairCounts]]),
+        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+      ],
+    });
+    if (bp.eePairs) {
+      Object.assign(this.bgs, {
+        eeContactGrad: [
+          bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
+          bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
+          bgAuto(this.pEeContactGrad, 2, [[3, bp.pairCounts], [4, bp.eePairs]]),
+        ],
+        datEeTrunc: [
+          bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, bp.pairCounts], [4, this.edgesBuf], [5, bp.eePairs]]),
+          bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+        ],
+      });
+    }
+    this.bpVersion = bp.version;
+  }
+
+  /**
+   * The demo starts each scene with the default pair buffers and lets them grow while it runs
+   * (every 120 frames). That makes a run depend on readback timing; the demo is interactive, so
+   * it is not reproducible anyway. An application that needs reproducible runs grows between
+   * scenes (TinyNedoWebGPUSolver.growBroadphase).
+   */
+  maybeGrowBroadphase() {
+    if (this.bpGrowing || ++this.bpGrowFrame < 120) return;
+    this.bpGrowFrame = 0;
+    this.bpGrowing = true;
+    const bp = this.broadphase;
+    bp.grow().catch(() => {}).finally(() => { if (this.broadphase === bp) this.bpGrowing = false; });
+  }
+
   /** Pipeline and bind groups for each stage of step_sequence.js (bind groups change with the scene). */
   stepStages() {
     const b = this.bgs;
@@ -1886,6 +1919,7 @@ class TinyNedoDemo {
     const bulk = mu + mesh.ka * st.stiffScale;
     const slope = (bulk * (1e-10 - 1.0) - mu) / 2e-10;
     const enableEE = st.enableEE && mesh.E > 0 && !hasRods;
+    if (enableEE) this.broadphase.ensureEE(); // before simFields(): it sets the EE capacity
 
     const gust = 1.0 + 0.35 * Math.sin(st.simTime * 2.4);
     const windX = (mesh.defaultWind?.[0] ?? 0) * gust + st.windSpeed * gust;
@@ -2009,6 +2043,8 @@ class TinyNedoDemo {
     };
 
     if (doSim) {
+      if (this.bpVersion !== this.broadphase.version) this.bindPairPasses();
+      this.maybeGrowBroadphase();
       // The solver step is shared with engine.js (step_sequence.js); the demo-only stages
       // (GPU rigid bodies, voxel SDF obstacles, rods, tearing) go in through its hooks.
       encodeSubsteps(cpass, this.stepStages(), {

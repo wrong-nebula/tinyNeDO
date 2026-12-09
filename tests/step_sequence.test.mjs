@@ -192,20 +192,44 @@ test("broadphase sizes follow the mesh, and bind provides the broadphase stages 
   const small = new Broadphase(device, pipelines, mesh(100, 150, 250));
   assert.equal(small.tableSize, 1024);
   assert.equal(small.vtCapacity, 65536);
+  // The EE structures are made on the first step with EE enabled.
+  assert.equal(small.eeCapacity, 0);
+  assert.equal(small.eePairs, null);
+  const before = small.bytes;
+  assert.equal(small.ensureEE(), true);
+  assert.equal(small.ensureEE(), false);
   assert.equal(small.eeCapacity, 65536);
+  assert.ok(small.bytes > before + 65536 * 8);
   const big = new Broadphase(device, pipelines, mesh(6912, 13254, 20163));
   assert.equal(big.tableSize, 32768);
   assert.equal(big.vtCapacity, DEFAULT_PAIRS_PER_ELEMENT * 6912);
+  big.ensureEE();
   assert.equal(big.eeCapacity, DEFAULT_PAIRS_PER_ELEMENT * 20163);
   // An explicit budget has no floor (the conformance tools use a small one to force overflows).
   const tight = new Broadphase(device, pipelines, mesh(100, 150, 250), { pairsPerElement: 2 });
+  tight.ensureEE();
   assert.equal(tight.vtCapacity, 200);
   assert.equal(tight.eeCapacity, 500);
-  assert.equal(tight.bytes, tight.buffers.reduce((n, b) => n + b.size, 0));
+  assert.equal(tight.bytes, [...tight.buffers].reduce((n, b) => n + b.size, 0));
   const b = { sim: "sim", faces: "faces", edges: "edges", restPos: "restPos", candidate: "candidate" };
+  const vtOnly = new Broadphase(device, pipelines, mesh(100, 150, 250));
+  assert.deepEqual(Object.keys(vtOnly.bind(b)), BROADPHASE_STAGES.filter((s) => !s.endsWith("EE")));
+  vtOnly.ensureEE(); // rebinds: the EE stages appear, in order
+  assert.deepEqual(Object.keys(vtOnly.stages), [...BROADPHASE_STAGES]);
   assert.deepEqual(Object.keys(big.bind(b)), [...BROADPHASE_STAGES]);
   const order = STEP_STAGES.filter((s) => BROADPHASE_STAGES.includes(s));
   assert.deepEqual(order, [...BROADPHASE_STAGES], "the broadphase stages are in STEP_STAGES, in this order");
+  // grow(): a buffer that overflowed or passed 3/4 of its capacity doubles its largest total.
+  const stat = (capacity, maxTotal, overflows) => ({ capacity, maxTotal, overflows });
+  big.readStats = async () => ({ vt: stat(big.vtCapacity, 100000, 0), ee: stat(big.eeCapacity, 10, 0) });
+  const v = big.version, eeCap = big.eeCapacity;
+  assert.equal((await big.grow()).grew, true);
+  assert.equal(big.vtCapacity, 200000);
+  assert.equal(big.eeCapacity, eeCap);
+  assert.equal(big.version, v + 1);
+  big.readStats = async () => ({ vt: stat(big.vtCapacity, 1000, 0), ee: stat(big.eeCapacity, 10, 0) });
+  assert.equal((await big.grow()).grew, false);
+  assert.equal(big.version, v + 1);
   // The query binds every buffer it reads (8 storage buffers, the per-stage limit).
   const q = big.stages.bpQuery[1];
   assert.deepEqual(q.map((bg) => bg.bindings), [[0, 1, 7], [3], [0, 1, 2, 3, 7]]);
