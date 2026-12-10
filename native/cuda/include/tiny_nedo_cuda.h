@@ -39,12 +39,13 @@ struct TinyNedoCudaBuffers {
     uint32_t num_hinges = 0;
     uint32_t num_tets = 0;
     uint32_t num_clusters = 0;
+    uint32_t num_supers = 0;            // Tiny-NeDO v3 level-2 super-clusters; 0 = v2 (no level 2)
     uint32_t reduce_parts = 0;
     uint32_t active_capsules = 0;
     uint32_t has_pin_targets = 0;
 
     // Device pointers (owned by solver or PyTorch tensors)
-    void* d_weights_f16 = nullptr;      // [11272] __half
+    void* d_weights_f16 = nullptr;      // [11272] (v2) or [13384] (v3) __half; v3 appends the level-2 weights
     uint32_t* d_faces = nullptr;        // [F*4]
     float* d_face_dm = nullptr;         // [F*4]
     float* d_face_area = nullptr;       // [F]
@@ -59,6 +60,10 @@ struct TinyNedoCudaBuffers {
     float* d_cluster_inv = nullptr;     // [C]
     uint32_t* d_coarse_row = nullptr;   // [C+1]
     uint32_t* d_coarse_nbr = nullptr;   // [c_nnz]
+    uint32_t* d_super_id = nullptr;     // [C] (v3 only, like the four below)
+    float* d_super_inv = nullptr;       // [S]
+    uint32_t* d_super_row = nullptr;    // [S+1]
+    uint32_t* d_super_nbr = nullptr;    // [s_nnz]
 
     float* d_pos_curr = nullptr;        // [N*4]
     float* d_vel_curr = nullptr;        // [N*4]
@@ -66,6 +71,7 @@ struct TinyNedoCudaBuffers {
     float* d_candidate = nullptr;       // [N*4]
     float* d_pred_disp = nullptr;       // [N*4]
     float* d_grad = nullptr;            // [N*4]
+    unsigned long long* d_grad_acc = nullptr;  // [N*4] fixed-point scatter accumulator (csrc/grad_fixed.cuh)
     float* d_raw_grad = nullptr;        // [N*4]
     float* d_last_grad = nullptr;       // [N*4]
     float* d_last_update = nullptr;     // [N*4]
@@ -82,6 +88,9 @@ struct TinyNedoCudaBuffers {
     float* d_coarse_h = nullptr;        // [C*32]
     float* d_coarse_out = nullptr;      // [C*32]
     uint32_t* d_frac_u32 = nullptr;     // [N]
+    int32_t* d_super_acc = nullptr;     // [S*32] (v3 only, like the two below)
+    float* d_super_h = nullptr;         // [S*32]
+    float* d_super_out = nullptr;       // [S*32]
 };
 
 void tinynedo_cuda_upload_capsules(const TinyNedoCudaCapsule* caps, uint32_t count, cudaStream_t stream);
@@ -93,6 +102,15 @@ void tinynedo_cuda_forward_launch(
 );
 
 void tinynedo_cuda_step_launch(
+    const TinyNedoCudaBuffers& b,
+    const TinyNedoCudaStepParams& p,
+    cudaStream_t stream
+);
+
+// The physics gradient alone (inertia + gravity + colliders, cloth, tets; no network) at
+// d_candidate, written to d_grad, for one substep of `p` (dt = p.dt / p.substeps). The caller
+// fills d_pos_curr, d_inertial and d_candidate first. Mirrors tinynedo_metal_eval_grad_only.
+void tinynedo_cuda_eval_grad_launch(
     const TinyNedoCudaBuffers& b,
     const TinyNedoCudaStepParams& p,
     cudaStream_t stream

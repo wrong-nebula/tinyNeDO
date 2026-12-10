@@ -7,7 +7,7 @@ ROOT = Path(__file__).parent
 setup(
     name="tinynedo-cuda",
     version="0.2.0",
-    description="FP16 Tensor Core (wmma) + CUDA Graphs Tiny-NeDO v2 neural physics optimizer for PyTorch",
+    description="FP16 Tensor Core (wmma) + CUDA Graphs Tiny-NeDO v2/v3 neural physics optimizer for PyTorch",
     packages=["tinynedo_cuda"],
     ext_modules=[
         CUDAExtension(

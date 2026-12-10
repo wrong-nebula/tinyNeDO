@@ -18,6 +18,8 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 
+#include "grad_fixed.cuh"
+
 using namespace nvcuda;
 
 static constexpr uint32_t W = 32u;
@@ -113,6 +115,8 @@ struct BatchedBuffers {
 
     const float* actions;           // [B * 6] (dx0,dy0,dz0, dx1,dy1,dz1)
     float* rewards;                 // [B]
+    // Last, so the fields above keep their offsets; keep in step with torch_binding_batched.cpp.
+    unsigned long long* grad_acc;   // [B * N * 4] fixed-point scatter accumulator (grad_fixed.cuh)
 };
 
 __device__ __forceinline__ float3 operator+(float3 a, float3 b) { return make_float3(a.x + b.x, a.y + b.y, a.z + b.z); }
@@ -234,6 +238,7 @@ __global__ void kb_vertex_grad(BatchedSimDesc d, BatchedBuffers b) {
         }
     }
     b.grad[gi] = make_float4(g.x, g.y, g.z, b.vel_curr[gi].w);
+    grad_fix_clear(b.grad_acc, gi);
 }
 
 __global__ void kb_elastic_grad(BatchedSimDesc d, BatchedBuffers b) {
@@ -242,7 +247,7 @@ __global__ void kb_elastic_grad(BatchedSimDesc d, BatchedBuffers b) {
     if (env >= d.B) return;
     uint32_t voff = env * d.N;
     const float4* cand = b.candidate + voff;
-    float* grad = reinterpret_cast<float*>(b.grad + voff);
+    unsigned long long* acc = b.grad_acc + voff * 4u;
 
     if (idx < d.F) {
         float area = b.face_area[idx];
@@ -260,9 +265,9 @@ __global__ void kb_elastic_grad(BatchedSimDesc d, BatchedBuffers b) {
         float3 p1 = area * (d.mu * f1 + (2.0f * deriv) * cross3(cr, f0));
         float3 g1 = dm.x * p0 + dm.z * p1, g2 = dm.y * p0 + dm.w * p1;
         float3 g0 = -g1 - g2;
-        atomicAdd(&grad[f.x * 4u + 0u], g0.x); atomicAdd(&grad[f.x * 4u + 1u], g0.y); atomicAdd(&grad[f.x * 4u + 2u], g0.z);
-        atomicAdd(&grad[f.y * 4u + 0u], g1.x); atomicAdd(&grad[f.y * 4u + 1u], g1.y); atomicAdd(&grad[f.y * 4u + 2u], g1.z);
-        atomicAdd(&grad[f.z * 4u + 0u], g2.x); atomicAdd(&grad[f.z * 4u + 1u], g2.y); atomicAdd(&grad[f.z * 4u + 2u], g2.z);
+        grad_fix_add3(acc, f.x, g0);
+        grad_fix_add3(acc, f.y, g1);
+        grad_fix_add3(acc, f.z, g2);
     }
     if (idx < d.H) {
         float hw = b.hinge_w[idx];
@@ -284,12 +289,21 @@ __global__ void kb_elastic_grad(BatchedSimDesc d, BatchedBuffers b) {
             float3 ge = normal_deriv(t, el, ds * cr);
             float3 ga = cross3(eb, g1), gb = cross3(g1, ea), gc = cross3(ed, g2), gd = cross3(g2, ec);
             float3 gx = -ga - gb, gy = -gc - gd, gz = ga + gd - ge, gw = gb + gc + ge;
-            atomicAdd(&grad[h.x * 4u + 0u], gx.x); atomicAdd(&grad[h.x * 4u + 1u], gx.y); atomicAdd(&grad[h.x * 4u + 2u], gx.z);
-            atomicAdd(&grad[h.y * 4u + 0u], gy.x); atomicAdd(&grad[h.y * 4u + 1u], gy.y); atomicAdd(&grad[h.y * 4u + 2u], gy.z);
-            atomicAdd(&grad[h.z * 4u + 0u], gz.x); atomicAdd(&grad[h.z * 4u + 1u], gz.y); atomicAdd(&grad[h.z * 4u + 2u], gz.z);
-            atomicAdd(&grad[h.w * 4u + 0u], gw.x); atomicAdd(&grad[h.w * 4u + 1u], gw.y); atomicAdd(&grad[h.w * 4u + 2u], gw.z);
+            grad_fix_add3(acc, h.x, gx);
+            grad_fix_add3(acc, h.y, gy);
+            grad_fix_add3(acc, h.z, gz);
+            grad_fix_add3(acc, h.w, gw);
         }
     }
+}
+
+// Adds the scattered fixed-point sums to the vertex terms, after every scatter.
+__global__ void kb_grad_resolve(BatchedSimDesc d, BatchedBuffers b) {
+    uint32_t env = blockIdx.y;
+    uint32_t i = blockIdx.x * WG_SIZE + threadIdx.x;
+    if (env >= d.B || i >= d.N) return;
+    uint32_t gi = env * d.N + i;
+    b.grad[gi] = grad_fix_resolve(b.grad[gi], b.grad_acc, gi);
 }
 
 // ============================================================================
@@ -796,6 +810,7 @@ extern "C" void tinynedo_batched_step_launch(const BatchedSimDesc& d, const Batc
         for (uint32_t it = 0; it < d.iterations; ++it) {
             kb_vertex_grad<<<gV, 64, 0, stream>>>(d, b);
             kb_elastic_grad<<<gEl, 64, 0, stream>>>(d, b);
+            kb_grad_resolve<<<gV, 64, 0, stream>>>(d, b);
 
             kb_nedo_reduce<<<gV, 64, 0, stream>>>(d, b);
             kb_nedo_encode<<<gV, 64, 0, stream>>>(d, b);

@@ -27,7 +27,8 @@
  *   frame1       positions after the first frame           (max vertex distance)
  *                A result may omit `traj.pos` only for scenes whose result depends on
  *                self-contact (`t.self_contact` = 1) and must give the reason in
- *                `traj.skipped`; the kernel checks still apply. Metal has no self-contact.
+ *                `traj.skipped`; the kernel checks still apply. Metal and CUDA have no
+ *                self-contact.
  *   late         later checkpoints: centroid, extents, mean edge strain
  *                (aggregates only: per-vertex positions diverge chaotically)
  *   invariants   pinned vertices on their targets, floor / sphere / capsules respected,
@@ -55,6 +56,9 @@ const RESULT_KEYS = ["fwd.update", "fwd.log_scale", "fwd2.update", "fwd2.log_sca
 
 /** Software rasterisers: deterministic with LP_NUM_THREADS=1, held to the tighter limits. */
 const SOFTWARE_DEVICE = /llvmpipe|lavapipe|swiftshader/i;
+// Result directories are <backend>-<variant>[-<tag>] (variant names use "_", never "-"); a
+// tagged run (e.g. a repeat run on the same GPU) gets the limits of its untagged variant.
+const baseVariant = (dir) => dir.split("-").slice(0, 2).join("-");
 
 function parseArgs(argv) {
   const a = {
@@ -321,7 +325,9 @@ function toolchainOf(variant) {
   }
   if (variant.startsWith("webgpu-")) return toolVersions.webgpu;
   if (variant.startsWith("vulkan-")) return toolVersions.glslang;
-  return ""; // metal-*: shaders are compiled by the OS at runtime; the OS release covers it
+  // metal-*: shaders are compiled by the OS at runtime; the OS release covers it.
+  // cuda-*: the device string names the CUDA and PyTorch versions that built the extension.
+  return "";
 }
 
 function loadPrints(goldens) {
@@ -435,7 +441,7 @@ function main() {
   const tolFor = (scene, variant, device) => {
     const hw = !SOFTWARE_DEVICE.test(device) ? tolFile.hardware ?? {} : {};
     return { ...tolFile.default, ...(tolFile.scenes?.[scene] ?? {}), ...(hw.default ?? {}), ...(hw.scenes?.[scene] ?? {}),
-      ...(tolFile.variants?.[variant] ?? {}) };
+      ...(tolFile.variants?.[variant] ?? tolFile.variants?.[baseVariant(variant)] ?? {}) };
   };
   const scenes = listScenes(args.packs);
   const variants = listDirs(args.results);

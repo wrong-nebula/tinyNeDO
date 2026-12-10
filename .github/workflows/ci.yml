@@ -163,6 +163,8 @@ jobs:
           node --check packages/three/dist/index.js
           node --check packages/three/three-pr/examples/jsm/physics/TinyNedoPhysics.js
           for f in conformance/*.mjs conformance/lib/*.mjs; do node --check "$f"; done
+          python3 -m py_compile conformance/run_cuda.py conformance/colab_cuda_job.py conformance/lib/tnpk.py
+          bash -n conformance/run_cuda_colab.sh
 
       - name: Unit tests (uniform layouts vs WGSL structs, step sequence, .d.ts files vs JS)
         run: node --test "tests/*.test.mjs"
