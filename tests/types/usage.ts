@@ -2,7 +2,7 @@
 // each ts-expect-error directive must fail to compile, or tsc reports the directive as unused.
 import { TinyNedoWebGPUSolver } from "../../engine.js";
 import type { TinyNedoMeshData, TinyNedoShaderSources, TinyNedoStepOptions } from "../../engine.js";
-import { encodeSubsteps, HASH_TABLE_SIZE, STEP_HOOKS, STEP_STAGES } from "../../step_sequence.js";
+import { encodeSubsteps, STEP_HOOKS, STEP_STAGES } from "../../step_sequence.js";
 import type { StepPlan, StepStages } from "../../step_sequence.js";
 import { DAT_PARAMS, SIM_PARAMS, packUniforms } from "../../uniforms.js";
 import * as src from "../../packages/three/src/index.js";
@@ -44,7 +44,7 @@ export async function engineApi(): Promise<void> {
   const plan: StepPlan = {
     verts: a.numVerts, faces: a.numFaces, hinges: a.numHinges, edges: a.numEdges, tets: a.numTets,
     clusters: a.numClusters, supers: a.numSupers, substeps: 1, iterations: 1, broadphaseEvery: 4,
-    enableEE: ee, indirect: a.indirectBuf,
+    buckets: a.broadphase.tableSize, enableEE: ee, indirect: a.indirectBuf, rebuildArgs: a.broadphase.rebuildArgs,
   };
   const [pipeline, bindGroups] = stages.prepare ?? [];
   encodeSubsteps(encoder.beginComputePass(), stages, plan, {
@@ -53,7 +53,9 @@ export async function engineApi(): Promise<void> {
     },
   });
   const names: readonly string[] = [...STEP_STAGES, ...STEP_HOOKS];
-  const sizes: number[] = [HASH_TABLE_SIZE, SIM_PARAMS.size, DAT_PARAMS.size, packUniforms(SIM_PARAMS, {}).byteLength];
+  const sizes: number[] = [a.broadphase.vtCapacity, SIM_PARAMS.size, DAT_PARAMS.size, packUniforms(SIM_PARAMS, {}).byteLength];
+  const stats: Promise<number> = a.readBroadphaseStats().then((s) => s.vt.maxTotal + s.ee.overflows);
+  void stats;
   void [sim, dat, faces, v3, names, sizes];
 
   // @ts-expect-error buffers are read-only

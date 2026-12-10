@@ -218,6 +218,34 @@ typedef struct TinyNedoVulkanProfile {
     double finish_step_ms;
 } TinyNedoVulkanProfile;
 
+// Self-contact broadphase statistics since the solver was made, per pair type (EE all zeros
+// until the first step with EE enabled makes its structures).
+typedef struct TinyNedoVulkanPairStats {
+    uint32_t capacity;        // pairs the buffer holds
+    uint32_t max_total;       // the largest pair total a broadphase needed
+    uint32_t overflows;       // broadphases whose total exceeded the capacity (pairs were dropped)
+    uint32_t broadphases;     // broadphases run
+    float max_half_extent;    // the largest element half-extent seen
+    float half_extent_limit;  // the cell size uses at most this half-extent
+    uint32_t over_limit;      // broadphases with an element above the limit (pairs can be missed)
+} TinyNedoVulkanPairStats;
+
+typedef struct TinyNedoVulkanBroadphaseStats {
+    uint32_t table_size;      // hash table buckets
+    uint64_t bytes;           // GPU memory of the broadphase's buffers
+    TinyNedoVulkanPairStats vt;
+    TinyNedoVulkanPairStats ee;
+} TinyNedoVulkanBroadphaseStats;
+
+// Waits for the queue, then reads the broadphase statistics.
+void tinynedo_vulkan_read_broadphase_stats(TinyNedoVulkanSolver* s, TinyNedoVulkanBroadphaseStats* out);
+
+// Enlarges each pair buffer that overflowed or whose largest total passed 3/4 of its capacity,
+// to twice that total (up to the device's limit). A full buffer drops the same pairs in every
+// run, but it drops them. Call it between scenes: the step at which a larger buffer takes effect
+// changes the results. Returns 1 if it enlarged a buffer.
+int tinynedo_vulkan_grow_broadphase(TinyNedoVulkanSolver* s);
+
 // Returns GPU timestamp elapsed time in milliseconds (and optionally wall-clock ms).
 double tinynedo_vulkan_step(
     TinyNedoVulkanSolver* s,

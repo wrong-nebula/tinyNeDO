@@ -1,13 +1,13 @@
 /** Types for step_sequence.js (the solver step's dispatch order, shared by engine.js and demo.js). */
-export declare const HASH_TABLE_SIZE: number;
-export declare const MAX_VT_PAIRS: number;
-export declare const MAX_EE_PAIRS: number;
 
 export type StepStageName =
   | "prepare"
-  | "hashClear" | "hashInsert" | "hashQuery" | "hashClearEE" | "hashInsertEE" | "hashQueryEE" | "buildIndirect"
+  | "bpClear" | "bpExtent" | "bpCount" | "bpScan" | "bpScanAdd" | "bpScatter" | "bpQuery"
+  | "bpClearEE" | "bpExtentEE" | "bpCountEE" | "bpScanEE" | "bpScanAddEE" | "bpScatterEE" | "bpQueryEE"
+  | "bpCheck" | "bpRebuildScan" | "bpRebuildScanAdd" | "bpRebuild" | "bpRebuildScanEE" | "bpRebuildScanAddEE" | "bpRebuildEE"
+  | "buildIndirect"
   | "datInit" | "datVtPred" | "datEePred" | "datApplyPred"
-  | "vertexGrad" | "elasticGrad" | "tetElastic" | "vtContactGrad" | "eeContactGrad"
+  | "vertexGrad" | "elasticGrad" | "tetElastic" | "vtContactGrad" | "eeContactGrad" | "gradResolve"
   | "nedoReduce" | "nedoEncode" | "nedoRestrict" | "nedoCoarse1"
   | "superClear" | "superRestrict" | "superHop1" | "superHop2" | "superProlong"
   | "nedoCoarse2" | "nedoProlong" | "nedoUpdate" | "nedoFinish"
@@ -28,9 +28,13 @@ export interface StepPlan {
   substeps: number; iterations: number;
   /** k > 0 rebuilds contact pairs before every k-th iteration (from the first); 0 only once per substep. */
   broadphaseEvery: number;
+  /** The broadphase's hash table size (a power of two). */
+  buckets: number;
   enableEE: boolean;
   /** Buffer the buildIndirect stage writes the VT (offset 0) and EE (offset 16) dispatch arguments to. */
   indirect: GPUBuffer;
+  /** Buffer bpCheck writes the pair rebuild's dispatch arguments to (VT at 0, 16, 32; EE at 48, 64, 80). */
+  rebuildArgs: GPUBuffer;
 }
 
 export type StepDispatch = (pipeline: GPUComputePipeline, bindGroups: BindGroupList, workgroups: number) => void;

@@ -6,6 +6,8 @@
 //   P(F)   = mu * F + lam * (J - 1 - mu/lam) * dJ/dF
 // Supports arbitrary per-tet heterogeneous (mu, lam) stiffness contrasts (e.g. 50:1)!
 // Uses only 5 storage buffers (<= 8 guaranteed WebGPU limit).
+// Gradients are added to the fixed-point accumulator of physics_grad.wgsl (grad_acc),
+// so their sum does not depend on thread scheduling; see grad_fix_add there.
 // ============================================================================
 
 struct TetParams {
@@ -20,24 +22,37 @@ struct TetParams {
 @group(0) @binding(2) var<storage, read> tet_dm_inv: array<vec4<f32>>;  // 3 vec4/tet: rows 0,1,2 of Dm^-1
 @group(0) @binding(3) var<storage, read> tet_mat: array<vec4<f32>>;     // (vol, mu, lam, pad)
 @group(0) @binding(4) var<storage, read> candidate: array<vec4<f32>>;   // [N]
-@group(0) @binding(5) var<storage, read_write> grad_u32: array<atomic<u32>>;
+// 8 u32 per vertex: lo.x, lo.y, lo.z, flags, hi.x, hi.y, hi.z, unused (physics_grad.wgsl)
+@group(0) @binding(5) var<storage, read_write> grad_acc: array<atomic<u32>>;
 
-fn atomicAddF32_tet(idx: u32, delta: f32) {
-    if (delta == 0.0) { return; }
-    var old_bits = atomicLoad(&grad_u32[idx]);
-    loop {
-        let new_bits = bitcast<u32>(bitcast<f32>(old_bits) + delta);
-        let res = atomicCompareExchangeWeak(&grad_u32[idx], old_bits, new_bits);
-        if (res.exchanged) { break; }
-        old_bits = res.old_value;
+// Same as grad_fix_add in physics_grad.wgsl (WGSL has no includes): add round(c * 2^32)
+// to the 64-bit fixed-point accumulator, carrying from the low word into the high word.
+const GRAD_FIX_LIMIT: f32 = 16777216.0;
+
+fn grad_fix_add(word: u32, c: f32) {
+    if (c == 0.0) { return; }
+    let m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT)) {
+        atomicOr(&grad_acc[(word & ~7u) + 3u], 1u);
+        return;
     }
+    let hm = floor(m);
+    var lo = u32(round((m - hm) * 4294967296.0));
+    var hi = u32(hm);
+    if (c < 0.0) {
+        hi = ~hi + select(0u, 1u, lo == 0u);
+        lo = 0u - lo;
+    }
+    let old = atomicAdd(&grad_acc[word], lo);
+    let dh = hi + select(0u, 1u, old > ~lo);
+    if (dh != 0u) { atomicAdd(&grad_acc[word + 4u], dh); }
 }
 
 fn add_tet_grad(v_idx: u32, g: vec3<f32>) {
-    let base = v_idx * 4u;
-    atomicAddF32_tet(base + 0u, g.x);
-    atomicAddF32_tet(base + 1u, g.y);
-    atomicAddF32_tet(base + 2u, g.z);
+    let base = v_idx * 8u;
+    grad_fix_add(base + 0u, g.x);
+    grad_fix_add(base + 1u, g.y);
+    grad_fix_add(base + 2u, g.z);
 }
 
 @compute @workgroup_size(64)

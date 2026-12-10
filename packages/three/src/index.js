@@ -335,6 +335,7 @@ export class TinyNedoThreeCloth {
     this.solver?.inertialBuf?.destroy();
     this.solver?.candidateBuf?.destroy();
     this.solver?.gradBuf?.destroy();
+    this.solver?.gradAccBuf?.destroy();
     this.solver?.rawGradBuf?.destroy();
     this.solver?.lastGradBuf?.destroy();
     this.solver?.lastUpdateBuf?.destroy();

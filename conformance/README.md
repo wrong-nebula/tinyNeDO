@@ -81,9 +81,11 @@ Scenes ([`scenes.mjs`](scenes.mjs)), all on the v3 3-level V-cycle:
 
 "Self-contact: yes" is measured, not assumed: with the VT/EE contact and truncation passes
 removed from `engine.js`, those scenes fail a late check (`cloth_capsule`: extent 95 mm;
-`cloth_two_layer`: 656 vertices through the other layer; `jelly_tet`: mean strain 0.044).
-A backend without self-contact (Metal, CUDA) may skip the trajectory of those scenes only;
-it still runs their kernel tests.
+`cloth_two_layer`: 656 vertices through the other layer). `jelly_tet`'s mean strain moved by
+0.044, which failed its limit of the time (0.02) but not today's (0.05, see Tolerances); its
+trajectory still depends on self-contact.
+A backend without self-contact (Metal, CUDA) may skip the trajectory of those scenes only; it
+still runs their kernel tests.
 
 ## How a run works
 
@@ -123,8 +125,8 @@ it still runs their kernel tests.
 Every limit in [`tolerances.json`](tolerances.json) is a multiple (about 2 to 6) of the
 worst value measured across all variants and scenes, on four platforms: Mesa lavapipe
 25.2.8 in Docker on Apple M1 (`LP_NUM_THREADS=1`), Mesa lavapipe 26.2.4 on the x86 GitHub
-runners, an Apple M1 GPU (WebGPU on Metal and native Metal, four runs), and an NVIDIA
-Tesla T4 on Google Colab (native CUDA 13.0, driver 580.82, eight runs). Lookups go
+runners, an Apple M1 GPU (WebGPU on Metal and native Metal), and an NVIDIA
+Tesla T4 on Google Colab (native CUDA 13.0, driver 580.82). Lookups go
 default < scene < hardware < variant.
 
 **Kernel tests.** Variants fall into two precision classes. FP32 activations:
@@ -134,7 +136,7 @@ default < scene < hardware < variant.
 | `forward` | `3e-5` (`cuda-scalar`: `1e-4`) | `2.6e-6` | `8.1e-6` | `6.9e-6` | `2.8e-5` |
 | `forward.small` | `1.5e-4` | `4.7e-6` | `4.8e-5` | `5.1e-5` | `3.2e-5` |
 | `*.log_scale` | `1e-4` | `4.8e-6` | `1.6e-5` | `1.7e-5` | `1.5e-5` |
-| `gradient` | `1e-5` | `0` (Docker) / `2.9e-7` (x86 CI) | `1.5e-6` | `1.5e-6` | `1.5e-6` |
+| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1.5e-6` | `1.5e-6` | `1.5e-6` |
 
 `cuda-scalar` keeps FP32 activations, but `native/cuda` is built with `--use_fast_math`
 (approximate `exp`, `erf` and division), so its `forward` is about four times further from the
@@ -148,28 +150,28 @@ FP16 activations (the variants in `tolerances.json` → `variants`):
 | `forward` | `2e-3` | `4.6e-4` | `1e-2` | `3.2e-3` | `3.2e-3` |
 | `forward.small` | `4e-3` | `1.1e-3` | `8e-3` | `2.4e-3` | `2.4e-3` |
 | `*.log_scale` | `5e-4` | `1.3e-4` | `5e-4` | `5.2e-5` | `8.3e-5` |
-| `gradient` | `1e-5` | `0` | `1e-5` | `1.5e-6` | `1.5e-6` |
+| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1e-5` | `1.5e-6` | `1.5e-6` |
 
 A tagged result directory (`<backend>-<variant>-<tag>`, e.g. a repeat run) gets the limits of
 `<backend>-<variant>`.
 
-**Trajectories.** On lavapipe every run is reproducible, and the differences come only from
-the variant and the CPU. On a real GPU float atomics change the summation order from run to
-run, so results spread further; those devices get the `hardware` limits. Native CUDA has no
-float atomics (it scatters in fixed point), so its runs are bit-reproducible, but its compiler
-rounds differently from lavapipe's and it keeps the `hardware` limits.
+**Trajectories.** Every run is reproducible across all four backends (WebGPU, Vulkan, Metal and
+CUDA sum gradients in fixed point), and the differences come only from the variant, the shader
+compiler and the CPU. Real GPUs round differently from lavapipe (fused multiply-adds, fast math
+on Metal and CUDA), so their results spread further from the goldens; those devices get the
+`hardware` limits.
 
 | Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 | Tesla T4 (CUDA) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.085` / `0.086` mm | `0.5` mm | `0.214` mm | `0.174` mm |
-| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0013` / `0.0014` mm | `0.5` mm | `0.239` mm | `0.106` mm (sphere) |
-| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.164` mm | skipped |
-| `frame1`, `jelly_tet` | `0.005` mm | `0.00007` / `0.00007` mm | `0.05` mm | `0.011` mm | skipped |
-| `late.centroid` | `40` mm | `16.5` / `9.0` mm | `40` mm | `15.3` mm | `17.6` mm |
-| `late.extent` | `80` mm | `38.9` / `54.5` mm | `100` mm | `63.2` mm | `45.7` mm |
-| `late.mean_strain`, cloth | `0.004` | `0.00085` / `0.0014` | `0.004` | `0.0016` | `0.0006` |
-| `late.mean_strain`, `jelly_tet` | `0.02` | `0.0066` / `0.0119` | `0.05` | `0.026` | skipped |
-| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.079` / `1.41` | same | `1.111` / `1.421` | `1.08` / skipped |
+| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.085` mm | `0.5` mm | `0.179` mm | `0.175` mm |
+| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0016` mm | `0.5` mm | `0.239` mm | `0.107` mm (sphere) |
+| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.163` mm | skipped |
+| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00006` mm | `0.05` mm | `0.011` mm | skipped |
+| `late.centroid` | `40` mm | `9.9` / `24.2` mm | `40` mm | `12.8` mm | `10.4` mm |
+| `late.extent` | `80` mm | `22.7` / `73.9` mm | `100` mm | `47.6` mm | `45.7` mm |
+| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0016` | `0.004` | `0.00086` | `0.0006` |
+| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.045` | `0.05` | `0.045` | skipped |
+| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.081` / `1.401` | same | `1.078` / `1.406` | `1.08` / skipped |
 | `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` | `0` |
 
 CUDA, like Metal, has no self-contact, so it runs the trajectories of `cloth_hang`,
@@ -179,22 +181,46 @@ The lavapipe goldens are recorded in Docker on arm64; the x86 CI column is the d
 from them on the GitHub runner (AMD EPYC, Mesa 26.2.4, LLVM 22). Most of it is CPU and LLVM
 code generation, not the variant: on `cloth_two_layer`, whose layers start inside each
 other's contact range, every variant including the reference differs by `0.117` mm at
-frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are all
-`cloth_capsule`, the most chaotic scene.
+frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are in
+`jelly_tet` and `cloth_capsule`, the two most chaotic scenes. The tightest margins are
+x86's `cloth_capsule` extent (`73.9` mm of `80`, from `webgpu-f32`, the reference variant
+itself) and the FP16-weight variants' `jelly_tet` strain (`0.045` of `0.05`, on x86 and the
+M1 alike). Both are stable: output is bit-identical from run to run on a given CPU, and the
+two runner CPUs CI has used (EPYC 7763 and 9V74) gave the same bits before this change.
+
+**`jelly_tet`'s mean strain** is the one late check whose limit is not a comfortable multiple
+of what the variants show. Its frame-20 checkpoint falls mid-bounce: the cube lands at
+frame 13, squashes to a first minimum at frame 18 and a deeper one at frame 24, and mean
+strain moves by 0.01 to 0.03 per frame in between. Rounding alone moves it a lot there:
+shifting the cube sideways by 10 to 70 µm (which changes nothing but the rounding) moves its
+frame-20 mean strain by up to `0.043` on lavapipe and `0.035` on an M1, with this solver and
+the one before the order-independent scatter alike; at frame 40 by at most `0.015`. The
+limit is `0.05` on every platform. The FP16-weights golden is itself an outlier of that
+spread (`0.870` at frame 20, where the other lavapipe runs land between `0.827` and `0.852`), which is
+why the variants that load FP16 weights show the largest values. Mean strain is a weak
+self-contact check here: without the self-contact force, frame-20 strain moves by about as
+much as rounding moves it.
 
 ### Why later frames are compared loosely
 
-Per-vertex positions cannot be compared tightly beyond the first frame. The WebGPU,
-Vulkan and Metal solvers accumulate gradients with float atomics, so thread scheduling
-changes the rounding order, and the simulation amplifies that quickly. Running **the same backend twice**
-on multi-threaded lavapipe gives positions that agree to `0.0002` mm after frame 1 but
-differ by up to `24` mm (`cloth_hang`) and `116` mm (`cloth_sphere`) by frame 30.
-The physical behaviour is the same (centroid within `20` mm, mean strain within `0.02`),
-so later checkpoints compare those aggregates instead.
+Per-vertex positions cannot be compared tightly across variants beyond the first frame.
+The variants round differently (FP16 activations, shader compilers, the CPU that lavapipe
+compiles for), and the simulation amplifies a difference of one ulp to centimetres within
+30 frames. The physical behaviour is the same, so later checkpoints compare aggregates
+(centroid, extents, mean strain) instead.
 
-`run.sh` sets `LP_NUM_THREADS=1`, which makes lavapipe single-threaded and every
-variant bit-reproducible. That is what the `determinism` check and the fingerprints
-rely on. On a real GPU use `run.sh --no-determinism`.
+Within one variant, runs are bit-reproducible. The gradient is summed in fixed point, and
+the self-contact broadphase finds the same pairs whatever the thread schedule
+([`DETERMINISTIC_SCATTER.md`](DETERMINISTIC_SCATTER.md)). Multi-threaded lavapipe gives the
+same bits as one thread, and repeated runs on an Apple M1 give the same bits too, as does
+GitHub's macOS runner (a virtual M1): its 36 outputs equal those of a local M1. Before
+that change, the gradient was summed with float atomics, and running the same backend twice
+on multi-threaded lavapipe gave positions that differed by up to `116` mm by frame 30.
+
+`run.sh` sets `LP_NUM_THREADS=1` anyway: the thread count is part of the fingerprint key
+(below), and the fingerprints are recorded with one thread. The `determinism` check runs
+each variant twice. On a real GPU it should pass as well, but CI does not run it there yet;
+`run.sh --no-determinism` skips it.
 
 ### Fingerprints
 
@@ -247,11 +273,11 @@ one fails `fingerprint` as well; the second column lists what catches it beyond 
 | `physics_grad.wgsl`: pin targets gated on the capsule count (`ee_params.w` → `.z`) | `inv.pinned` (`200` mm), `frame1`, `late.*` |
 | `engine.js`: one solver iteration dropped per substep | `frame1` on `cloth_sphere` (`0.23` mm) and `jelly_tet` |
 | `engine.js`: prolongation pass skipped | `frame1`, `late.*` |
-| `engine.js`: Planar-DAT safe radius `0.45` → `0.30` | `late.mean_strain` on `jelly_tet` (`0.040`, limit `0.02`) |
-| `engine.js`: VT contact gradient dispatch removed | `late.mean_strain` on `jelly_tet` (`0.025`) |
-| `physics_grad.wgsl`: VT broadphase records no pairs | `late.mean_strain` on `jelly_tet` (`0.052`) |
+| `engine.js`: Planar-DAT safe radius `0.45` → `0.30` | nothing else since `jelly_tet`'s strain limit is `0.05` (it moved `late.mean_strain` on `jelly_tet` by `0.040`) |
+| `engine.js`: VT contact gradient dispatch removed | nothing else since `jelly_tet`'s strain limit is `0.05` (`late.mean_strain` on `jelly_tet`: `0.025`) |
+| `physics_grad.wgsl`: VT broadphase records no pairs | `late.mean_strain` on `jelly_tet` (`0.052`, limit `0.05`) |
 | `engine.js`: Planar-DAT truncation not applied inside the iterations | every trajectory check, `inv.layers` (`57` vertices) |
-| `engine.js`: all self-contact removed (VT/EE gradients and truncation, six lines) | `inv.layers` (`656` vertices), `late.extent` on `cloth_capsule` (`95` mm), `late.mean_strain` on `jelly_tet` |
+| `engine.js`: all self-contact removed (VT/EE gradients and truncation, six lines) | `inv.layers` (`656` vertices), `late.extent` on `cloth_capsule` (`95` mm) |
 | `mesh.js`: default cloth density changed | `pack` (scene changed, goldens stale) |
 | `tiny_nedo_v2.metal`: membrane force × 1.02 | `gradient` on `metal-scalar` and `metal-mma` |
 | `tiny_nedo_v2.metal`: epsilon `1e-5` → `1e-3` | `forward.small` on both Metal variants (`0.016` to `0.026`), `forward` on `metal-scalar` |
@@ -260,9 +286,13 @@ one fails `fingerprint` as well; the second column lists what catches it beyond 
 | `tiny_nedo_cuda.cu`: gravity × 1.02 in the vertex gradient | `gradient` on four scenes (`3.0e-5` to `4.3e-3`); on `cloth_sphere` and `cloth_capsule` contact dominates the perturbed state and it stays under the limit (`9.4e-7`) |
 | `run_cuda.py`: pin targets one frame late | `frame1` (`8.3` mm) and `inv.pinned` (`6.7` mm) on `cloth_pin_drag`, both CUDA variants |
 
-Four breaks are caught by the fingerprint only: EE disabled, the in-iteration VT
-truncation removed, the same-layer test in the VT broadphase made unconditional, and the
-`1.01e-5` epsilon above. That is what `--strict-fingerprints` on CI is for.
+Six breaks are caught by the fingerprint only: EE disabled, the in-iteration VT
+truncation removed, the same-layer test in the VT broadphase made unconditional, the
+`1.01e-5` epsilon above, and, since `jelly_tet`'s strain limit was raised to `0.05` (see
+Tolerances), the Planar-DAT safe radius and the VT gradient dispatch. That is what
+`--strict-fingerprints` on CI is for. The values in this table were measured before the
+order-independent scatter, against the goldens of that time; the breaks have not been rerun
+since.
 
 ## Known differences between backends
 
@@ -270,7 +300,9 @@ Found while building the suite. All are inside the current tolerances, and all a
 candidates for the single-source shader work. Neither side is "fixed" here:
 
 - **Broadphase cadence.** `engine.js` rebuilds the contact pairs on iteration 0 and every
-  fourth iteration; the Vulkan backend rebuilds once per substep.
+  fourth iteration; the Vulkan backend rebuilds once per substep. Both use the same
+  broadphase (`physics_grad.wgsl`, section 4, and its port `broadphase_contact.comp`), so a
+  broadphase at the same positions finds the same pairs on both.
 - **Planar-DAT safe radius.** `engine.js` uses `0.45 * query_radius`; Vulkan uses
   `0.5 * 0.85 * query_radius` (= `0.425`).
 - **Activation precision.** Vulkan stores network activations as `float16_t`
@@ -316,9 +348,13 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   `jelly_tet` do.
 - **One self-contact mechanism at a time in cloth.** VT contact, EE contact and Planar-DAT
   truncation each keep the two layers apart on their own, so removing any one of them changes
-  the bits but no cloth check (VT removal is caught on `jelly_tet`). `inv.layers` fires only
-  when self-contact fails as a whole. On a platform without recorded fingerprints these
-  breaks would pass.
+  the bits but no cloth check. `inv.layers` fires only when self-contact fails as a whole.
+  On a platform without recorded fingerprints these breaks would pass.
+- **Self-contact in `jelly_tet`.** Its mean strain moves by about as much without the
+  self-contact force as from rounding alone (see Tolerances), so only a break as large as a
+  broadphase that records no pairs shows; smaller VT breaks are caught by the fingerprint
+  only. A check that separates them would need a measure that the bounce's timing does not
+  dominate.
 - **Small changes inside FP16-activation networks.** The Vulkan update shader's LayerNorm
   epsilon at `1e-3` stays within the Vulkan forward limits on `cloth_hang`; FP16 rounding
   of the activations is about as large as the effect. Catching it by tolerance would need a
@@ -329,10 +365,17 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   step's dispatch order (`step_sequence.js`) with `engine.js`, so the unit tests check those.
   But it builds contact pairs once per substep, where `engine.js` rebuilds them every 4
   iterations, and it uses a different Planar-DAT safe radius, so no scene runs its settings.
+- **Pair-buffer overflow.** No conformance scene fills its pair buffers, so the
+  deterministic rebuild after an overflow is only tested by hand, on WebGPU
+  (`tools/missed_contacts.mjs` with a small `--ppe` checks the kept pairs against the
+  predicted prefix).
+- **Determinism on real GPUs on CI.** Repeated runs on an Apple M1 are bit-identical, and
+  CI's macOS runner gives the same bits as a local M1 (its fingerprints are recorded), but
+  CI's Metal job has no rerun or strict fingerprint check yet.
 - **CUDA on CI, and on NVIDIA GPUs other than the T4.** CUDA runs on Colab by hand
   (`run_cuda_colab.sh`), and its limits were measured on a Tesla T4 (sm_75) only. The batched
-  RL engine (`tiny_nedo_batched_cuda.cu`) is not covered: it is a cloth-folding environment
-  with its own energy terms, grippers and rewards.
+  RL engine (`tiny_nedo_batched_cuda.cu`) is not covered by the conformance suite: it is a
+  cloth-folding environment with its own energy terms, grippers and rewards.
 - **Unity, Godot and Unreal.**
 - **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
   any real GPU.

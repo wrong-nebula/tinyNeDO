@@ -22,7 +22,7 @@
     "cloth_two_layer": { "first_frame_max_mm": 0.3 },
     "jelly_tet": {
       "first_frame_max_mm": 0.005,
-      "late_mean_strain_abs": 0.02,
+      "late_mean_strain_abs": 0.05,
       "max_edge_strain": 2.0
     }
   },

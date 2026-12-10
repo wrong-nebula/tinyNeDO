@@ -1,5 +1,4 @@
 #version 450
-#extension GL_EXT_shader_atomic_float : require
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std140) uniform SimParams {
@@ -43,17 +42,37 @@ layout(set = 0, binding = 4, std430) readonly buffer HingesBuf    { uvec4 hinges
 layout(set = 0, binding = 5, std430) readonly buffer HingeWBuf    { float hinge_weight[]; };
 layout(set = 0, binding = 6, std430) readonly buffer VelCurrBuf   { vec4 vel_curr[]; };
 layout(set = 0, binding = 7, std430) readonly buffer CandidateBuf { vec4 candidate[]; };
-layout(set = 0, binding = 8, std430) buffer GradF32Buf            { float grad_f32[]; };
+layout(set = 0, binding = 8, std430) buffer GradAccBuf { uint grad_acc[]; }; // 8 words per vertex
 
-void atomicAddF32(uint idx, float delta) {
-    if (delta != 0.0) atomicAdd(grad_f32[idx], delta);
+// Fixed-point gradient scatter: the same formula as grad_fix_add in shaders/physics_grad.wgsl,
+// which explains it. grad_acc holds 8 words per vertex (lo.xyz, flags, hi.xyz, unused); the
+// grad_resolve pass adds the exact sum to the vertex term after every scatter of the iteration.
+const float GRAD_FIX_LIMIT = 16777216.0;
+
+void grad_fix_add(uint word, float c) {
+    if (c == 0.0) return;
+    float m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT)) {
+        atomicOr(grad_acc[(word & ~7u) + 3u], 1u);
+        return;
+    }
+    float hm = floor(m);
+    uint lo = uint(roundEven((m - hm) * 4294967296.0));
+    uint hi = uint(hm);
+    if (c < 0.0) {
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+        lo = 0u - lo;
+    }
+    uint old = atomicAdd(grad_acc[word], lo);
+    uint dh = hi + (old > ~lo ? 1u : 0u);
+    if (dh != 0u) atomicAdd(grad_acc[word + 4u], dh);
 }
 
 void add_grad_vec3(uint v_idx, vec3 g) {
-    uint base = v_idx * 4u;
-    atomicAddF32(base + 0u, g.x);
-    atomicAddF32(base + 1u, g.y);
-    atomicAddF32(base + 2u, g.z);
+    uint base = v_idx * 8u;
+    grad_fix_add(base + 0u, g.x);
+    grad_fix_add(base + 1u, g.y);
+    grad_fix_add(base + 2u, g.z);
 }
 
 vec3 normal_deriv(vec3 n, float len, vec3 g) {

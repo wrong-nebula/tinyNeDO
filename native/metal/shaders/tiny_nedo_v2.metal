@@ -149,23 +149,53 @@ inline float approx_erf(float x) {
 }
 inline float gelu(float x) { return 0.5f * x * (1.0f + approx_erf(x * 0.7071067811865476f)); }
 
-inline void atomicAddF32(device atomic_uint* buf, uint idx, float delta) {
-    if (delta == 0.0f) return;
-    uint expected = atomic_load_explicit(&buf[idx], memory_order_relaxed);
-    while (true) {
-        uint desired = as_type<uint>(as_type<float>(expected) + delta);
-        if (atomic_compare_exchange_weak_explicit(
-                &buf[idx], &expected, desired, memory_order_relaxed, memory_order_relaxed)) {
-            break;
-        }
+// Order-independent gradient scatter: the same formula as grad_fix_add in
+// shaders/physics_grad.wgsl, which explains it. vertex_grad_sdf writes each vertex's own term to
+// grad_u32 and clears its accumulator; the elastic and tet kernels add round(c * 2^32) to a
+// 64-bit two's-complement accumulator per component (grad_acc: 8 words per vertex, lo.xyz, flags,
+// hi.xyz, unused) from two 32-bit atomics with an explicit carry; grad_resolve adds the exact sum
+// to the vertex term. Integer addition is associative, so the gradient does not depend on thread
+// scheduling. The library is compiled with fast math, so a non-finite contribution is recognised
+// by its exponent bits rather than by a comparison.
+constant float GRAD_FIX_LIMIT = 16777216.0f;
+
+inline void grad_fix_add(device atomic_uint* grad_acc, uint word, float c) {
+    if (c == 0.0f) return;
+    float m = fabs(c);
+    if ((as_type<uint>(c) & 0x7f800000u) == 0x7f800000u || !(m < GRAD_FIX_LIMIT)) {
+        atomic_fetch_or_explicit(&grad_acc[(word & ~7u) + 3u], 1u, memory_order_relaxed);
+        return;
     }
+    float hm = floor(m);
+    uint lo = uint(rint((m - hm) * 4294967296.0f));
+    uint hi = uint(hm);
+    if (c < 0.0f) {
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+        lo = 0u - lo;
+    }
+    uint old = atomic_fetch_add_explicit(&grad_acc[word], lo, memory_order_relaxed);
+    uint dh = hi + (old > ~lo ? 1u : 0u);
+    if (dh != 0u) atomic_fetch_add_explicit(&grad_acc[word + 4u], dh, memory_order_relaxed);
 }
 
-inline void add_grad_vec3(device atomic_uint* grad_u32, uint v_idx, float3 g) {
-    uint base = v_idx * 4u;
-    atomicAddF32(grad_u32, base + 0u, g.x);
-    atomicAddF32(grad_u32, base + 1u, g.y);
-    atomicAddF32(grad_u32, base + 2u, g.z);
+inline void add_grad_vec3(device atomic_uint* grad_acc, uint v_idx, float3 g) {
+    uint base = v_idx * 8u;
+    grad_fix_add(grad_acc, base + 0u, g.x);
+    grad_fix_add(grad_acc, base + 1u, g.y);
+    grad_fix_add(grad_acc, base + 2u, g.z);
+}
+
+// The 64-bit fixed-point value (hi, lo) in units of 2^-32, as f32.
+inline float grad_fix_to_f32(uint hi, uint lo) {
+    bool neg = (hi & 0x80000000u) != 0u;
+    uint h = hi;
+    uint l = lo;
+    if (neg) {
+        h = ~hi + (lo == 0u ? 1u : 0u);
+        l = 0u - lo;
+    }
+    float r = float(h) + float(l) * (1.0f / 4294967296.0f);
+    return neg ? -r : r;
 }
 
 inline float3 eval_contact_and_friction(
@@ -261,6 +291,7 @@ kernel void vertex_grad_sdf(
     device const float4* candidate [[buffer(4)]],
     device atomic_uint* grad_u32 [[buffer(5)]],
     constant CapsuleSet& cap_set [[buffer(6)]],
+    device atomic_uint* grad_acc [[buffer(7)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= sim.num_verts) return;
@@ -305,6 +336,31 @@ kernel void vertex_grad_sdf(
     atomic_store_explicit(&grad_u32[base + 1u], as_type<uint>(g.y), memory_order_relaxed);
     atomic_store_explicit(&grad_u32[base + 2u], as_type<uint>(g.z), memory_order_relaxed);
     atomic_store_explicit(&grad_u32[base + 3u], as_type<uint>(pinned_f), memory_order_relaxed);
+
+    // Start this iteration's scatter sum (grad_fix_add) from zero.
+    for (uint w = 0u; w < 8u; ++w) {
+        atomic_store_explicit(&grad_acc[i * 8u + w], 0u, memory_order_relaxed);
+    }
+}
+
+// Adds the scatter sum to each vertex's own term, after every scatter (one f32 addition per
+// component in a fixed order). A non-finite or too large contribution makes the gradient NaN.
+kernel void grad_resolve(
+    constant SimParams& sim [[buffer(0)]],
+    device atomic_uint* grad_u32 [[buffer(5)]],
+    device atomic_uint* grad_acc [[buffer(7)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= sim.num_verts) return;
+    uint a = i * 8u;
+    uint b = i * 4u;
+    uint flags = atomic_load_explicit(&grad_acc[a + 3u], memory_order_relaxed);
+    for (uint c = 0u; c < 3u; ++c) {
+        float s = grad_fix_to_f32(atomic_load_explicit(&grad_acc[a + 4u + c], memory_order_relaxed),
+                                  atomic_load_explicit(&grad_acc[a + c], memory_order_relaxed));
+        float g = as_type<float>(atomic_load_explicit(&grad_u32[b + c], memory_order_relaxed)) + s;
+        atomic_store_explicit(&grad_u32[b + c], flags != 0u ? 0x7fc00000u : as_type<uint>(g), memory_order_relaxed);
+    }
 }
 
 kernel void cloth_elastic_grad(
@@ -316,7 +372,7 @@ kernel void cloth_elastic_grad(
     device const float* hinge_weight [[buffer(5)]],
     device const float4* vel_curr [[buffer(6)]],
     device const float4* candidate [[buffer(7)]],
-    device atomic_uint* grad_u32 [[buffer(8)]],
+    device atomic_uint* grad_acc [[buffer(8)]],
     uint idx [[thread_position_in_grid]]
 ) {
     if (idx < sim.num_faces) {
@@ -371,9 +427,9 @@ kernel void cloth_elastic_grad(
                 }
             }
 
-            add_grad_vec3(grad_u32, f.x, -g1 - g2 + g_aero);
-            add_grad_vec3(grad_u32, f.y, g1 + g_aero);
-            add_grad_vec3(grad_u32, f.z, g2 + g_aero);
+            add_grad_vec3(grad_acc, f.x, -g1 - g2 + g_aero);
+            add_grad_vec3(grad_acc, f.y, g1 + g_aero);
+            add_grad_vec3(grad_acc, f.z, g2 + g_aero);
         }
     }
 
@@ -398,10 +454,10 @@ kernel void cloth_elastic_grad(
                 float3 ge = normal_deriv(t, el, ds * cr);
                 float3 ga = cross(b, g1), gb = cross(g1, a);
                 float3 gc = cross(d, g2), gd = cross(g2, c);
-                add_grad_vec3(grad_u32, h.x, -ga - gb);
-                add_grad_vec3(grad_u32, h.y, -gc - gd);
-                add_grad_vec3(grad_u32, h.z, ga + gd - ge);
-                add_grad_vec3(grad_u32, h.w, gb + gc + ge);
+                add_grad_vec3(grad_acc, h.x, -ga - gb);
+                add_grad_vec3(grad_acc, h.y, -gc - gd);
+                add_grad_vec3(grad_acc, h.z, ga + gd - ge);
+                add_grad_vec3(grad_acc, h.w, gb + gc + ge);
             }
         }
     }
@@ -413,7 +469,7 @@ kernel void tet_elastic_grad(
     device const float4* tet_dm_inv [[buffer(2)]],
     device const float4* tet_mat [[buffer(3)]],
     device const float4* candidate [[buffer(4)]],
-    device atomic_uint* grad_u32 [[buffer(5)]],
+    device atomic_uint* grad_acc [[buffer(5)]],
     uint ti [[thread_position_in_grid]]
 ) {
     if (ti >= tp.num_tets) return;
@@ -439,10 +495,10 @@ kernel void tet_elastic_grad(
     float3 g1 = p0 * r0.x + p1 * r0.y + p2 * r0.z;
     float3 g2 = p0 * r1.x + p1 * r1.y + p2 * r1.z;
     float3 g3 = p0 * r2.x + p1 * r2.y + p2 * r2.z;
-    add_grad_vec3(grad_u32, t.x, -g1 - g2 - g3);
-    add_grad_vec3(grad_u32, t.y, g1);
-    add_grad_vec3(grad_u32, t.z, g2);
-    add_grad_vec3(grad_u32, t.w, g3);
+    add_grad_vec3(grad_acc, t.x, -g1 - g2 - g3);
+    add_grad_vec3(grad_acc, t.y, g1);
+    add_grad_vec3(grad_acc, t.z, g2);
+    add_grad_vec3(grad_acc, t.w, g3);
 }
 
 // ============================================================================

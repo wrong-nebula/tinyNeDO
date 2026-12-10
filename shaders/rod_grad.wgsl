@@ -21,24 +21,37 @@ struct RodParams {
 @group(0) @binding(4) var<storage, read> rod_bend_meta: array<vec4<f32>>; // [B] (k_bend, l0, l1, 0)
 @group(0) @binding(5) var<storage, read> candidate: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> vel_curr: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> grad_u32: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> grad_acc: array<atomic<u32>>; // 8 u32 per vertex
 
-fn atomicAddF32_rd(idx: u32, delta: f32) {
-    if (delta == 0.0) { return; }
-    var old_bits = atomicLoad(&grad_u32[idx]);
-    loop {
-        let new_bits = bitcast<u32>(bitcast<f32>(old_bits) + delta);
-        let res = atomicCompareExchangeWeak(&grad_u32[idx], old_bits, new_bits);
-        if (res.exchanged) { break; }
-        old_bits = res.old_value;
+// Fixed-point gradient scatter, the same as grad_fix_add in physics_grad.wgsl (which
+// explains it): grad_acc holds 8 u32 per vertex (lo.xyz, flags, hi.xyz, unused), and
+// grad_resolve adds the exact sum to the vertex term after every scatter of the iteration.
+const GRAD_FIX_LIMIT_rd: f32 = 16777216.0;
+
+fn grad_fix_add_rd(word: u32, c: f32) {
+    if (c == 0.0) { return; }
+    let m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT_rd)) {
+        atomicOr(&grad_acc[(word & ~7u) + 3u], 1u);
+        return;
     }
+    let hm = floor(m);
+    var lo = u32(round((m - hm) * 4294967296.0));
+    var hi = u32(hm);
+    if (c < 0.0) {
+        hi = ~hi + select(0u, 1u, lo == 0u);
+        lo = 0u - lo;
+    }
+    let old = atomicAdd(&grad_acc[word], lo);
+    let dh = hi + select(0u, 1u, old > ~lo);
+    if (dh != 0u) { atomicAdd(&grad_acc[word + 4u], dh); }
 }
 
 fn add_grad_rd(v_idx: u32, g: vec3<f32>) {
-    let base = v_idx * 4u;
-    atomicAddF32_rd(base + 0u, g.x);
-    atomicAddF32_rd(base + 1u, g.y);
-    atomicAddF32_rd(base + 2u, g.z);
+    let base = v_idx * 8u;
+    grad_fix_add_rd(base + 0u, g.x);
+    grad_fix_add_rd(base + 1u, g.y);
+    grad_fix_add_rd(base + 2u, g.z);
 }
 
 @compute @workgroup_size(64)

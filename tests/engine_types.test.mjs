@@ -51,8 +51,8 @@ test("engine.d.ts declares exactly the members of TinyNedoWebGPUSolver in engine
 
 test("TinyNedoStepOptions has exactly the step options engine.js reads", () => {
   // The constructor and load() options are declared inline with them.
-  const ctorOpts = ["hasF16", "hasSubgroups"];
-  const loadOpts = ["preferF16", "preferSubgroups"];
+  const ctorOpts = ["hasF16", "hasSubgroups", "pairsPerElement"];
+  const loadOpts = ["preferF16", "preferSubgroups", "pairsPerElement"];
   const read = [...engineJs.matchAll(/\bopts\.([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
   const stepOpts = read.filter((name) => !ctorOpts.includes(name) && !loadOpts.includes(name));
   assert.ok(stepOpts.includes("capsules") && stepOpts.includes("boxRot2"));

@@ -79,6 +79,60 @@ export interface TinyNedoStepOptions {
   capsules?: TinyNedoCapsule[];
 }
 
+/** One pair type's broadphase statistics since the solver was made. */
+export interface TinyNedoPairStats {
+  /** Pairs the buffer holds (initially `pairsPerElement` per vertex for VT, per edge for EE, at
+   *  least 65,536; growBroadphase() enlarges it). EE: 0 until the first step with EE enabled. */
+  capacity: number;
+  /** Largest number of pairs one broadphase found. */
+  maxTotal: number;
+  /** Broadphases that found more pairs than the capacity; each dropped the same pairs in every run. */
+  overflows: number;
+  broadphases: number;
+  /** Largest per-axis half-extent of an element's box. */
+  maxHalfExtent: number;
+  /** The cell size uses at most this half-extent (4 times the largest in the rest pose). */
+  halfExtentLimit: number;
+  /** Broadphases with an element above that limit: its pairs can be missed. */
+  overLimit: number;
+}
+
+/** The solver's self-contact broadphase (broadphase.js): sizes, and the buffers the step uses. */
+export interface TinyNedoBroadphase {
+  /** Hash table size (buckets): a power of two, at least the number of faces or edges. */
+  readonly tableSize: number;
+  /** Pair buffer capacities (pairs); EE is 0 until the first step with EE enabled. */
+  readonly vtCapacity: number;
+  readonly eeCapacity: number;
+  /** GPU memory of the broadphase's buffers, in bytes. */
+  readonly bytes: number;
+  readonly vtPairs: GPUBuffer;
+  /** null until the first step with EE enabled makes the EE structures. */
+  readonly eePairs: GPUBuffer | null;
+  /** Incremented when a buffer the step binds is replaced (EE made, a pair buffer grown). */
+  readonly version: number;
+  /** [0] VT pairs, [1] EE pairs, as the contact passes see them. */
+  readonly pairCounts: GPUBuffer;
+  /** VT (offset 0) and EE (offset 16) dispatch arguments of the pair passes. */
+  readonly indirect: GPUBuffer;
+  /** Dispatch arguments of the deterministic pair rebuild after an overflow (bpCheck writes them). */
+  readonly rebuildArgs: GPUBuffer;
+  readStats(): Promise<TinyNedoBroadphaseStats>;
+  /** Makes the EE structures if they do not exist yet; true if it made them. */
+  ensureEE(): boolean;
+  /** Enlarges each pair buffer that overflowed or passed 3/4 of its capacity, to twice its largest total. */
+  grow(): Promise<{ grew: boolean; stats: TinyNedoBroadphaseStats }>;
+}
+
+export interface TinyNedoBroadphaseStats {
+  /** Hash table size (buckets). */
+  tableSize: number;
+  /** GPU memory of the broadphase's buffers, in bytes. */
+  bytes: number;
+  vt: TinyNedoPairStats;
+  ee: TinyNedoPairStats;
+}
+
 /** WGSL sources for the solver's pipelines; `superV3` enables the v3 level. */
 export interface TinyNedoShaderSources {
   physics: string;
@@ -98,7 +152,7 @@ export declare class TinyNedoWebGPUSolver {
     mesh: TinyNedoMeshData,
     weightBytes: ArrayBuffer | ArrayBufferView,
     shaders: TinyNedoShaderSources,
-    opts?: { hasF16?: boolean; hasSubgroups?: boolean }
+    opts?: { hasF16?: boolean; hasSubgroups?: boolean; pairsPerElement?: number }
   );
 
   /** Fetch weights and shaders from `baseUrl` and build a solver with the best shader tier. */
@@ -106,7 +160,7 @@ export declare class TinyNedoWebGPUSolver {
     device: GPUDevice,
     mesh: TinyNedoMeshData,
     baseUrl?: string,
-    opts?: { preferF16?: boolean; preferSubgroups?: boolean }
+    opts?: { preferF16?: boolean; preferSubgroups?: boolean; pairsPerElement?: number }
   ): Promise<TinyNedoWebGPUSolver>;
 
   readonly device: GPUDevice;
@@ -135,6 +189,8 @@ export declare class TinyNedoWebGPUSolver {
   readonly inertialBuf: GPUBuffer;
   readonly candidateBuf: GPUBuffer;
   readonly gradBuf: GPUBuffer;
+  /** 64-bit fixed-point scatter accumulator, 8 u32 per vertex (physics_grad.wgsl, grad_fix_add). */
+  readonly gradAccBuf: GPUBuffer;
   readonly rawGradBuf: GPUBuffer;
   readonly lastGradBuf: GPUBuffer;
   readonly lastUpdateBuf: GPUBuffer;
@@ -145,17 +201,16 @@ export declare class TinyNedoWebGPUSolver {
   private activeCapsules;
   private hasPinTargets;
   private bgs;
+  /** Hash grid and pair buffers of the self-contact broadphase. */
+  readonly broadphase: TinyNedoBroadphase;
+  private pairPassBufs;
+  private bpVersion;
+  private bindPairPasses;
   private pPrepare;
   private pVertexGrad;
+  private pGradResolve;
   private pElasticGrad;
   private pTetElastic;
-  private pHashClear;
-  private pHashClearEE;
-  private pHashInsert;
-  private pHashQuery;
-  private pHashInsertEE;
-  private pHashQueryEE;
-  private pBuildIndirect;
   private pVtContactGrad;
   private pEeContactGrad;
   private pNedoReduce;
@@ -194,4 +249,12 @@ export declare class TinyNedoWebGPUSolver {
   stepStages(): StepStages;
   /** Upload this step's uniforms and record its compute pass into `encoder`. */
   encodeStep(encoder: GPUCommandEncoder, opts?: TinyNedoStepOptions): void;
+  /** Broadphase statistics so far, read back asynchronously (the steps do not wait for it). */
+  readBroadphaseStats(): Promise<TinyNedoBroadphaseStats>;
+  /**
+   * Enlarges the pair buffers that overflowed or passed 3/4 of their capacity, to twice the largest
+   * total. Waits for the submitted steps. Call it between scenes: within a scene, the step at which
+   * the larger buffer takes effect would depend on readback timing, and so would the results.
+   */
+  growBroadphase(): Promise<{ grew: boolean; stats: TinyNedoBroadphaseStats }>;
 }

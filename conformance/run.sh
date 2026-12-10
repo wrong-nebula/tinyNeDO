@@ -9,9 +9,10 @@
 #   conformance/run.sh --strict-fingerprints  # fail when output bits differ from those recorded
 #                                             # for this platform (CI uses this)
 #
-# LP_NUM_THREADS=1 makes Mesa lavapipe single-threaded. The solver accumulates
-# gradients with float atomics, so thread scheduling changes rounding order; one
-# thread makes every run bit-reproducible, which the determinism check relies on.
+# LP_NUM_THREADS=1 makes Mesa lavapipe single-threaded. Runs are bit-reproducible
+# with any thread count (the gradient is summed in fixed point and the broadphase
+# finds the same pairs whatever the schedule), but the thread count is part of the
+# fingerprint key, and the fingerprints are recorded with one thread.
 set -euo pipefail
 cd "$(dirname "$0")"
 
