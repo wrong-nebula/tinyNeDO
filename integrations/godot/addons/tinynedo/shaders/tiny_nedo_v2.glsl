@@ -1,7 +1,7 @@
 #[compute]
 #version 450
 // ============================================================================
-// Tiny-NeDO v2 — Godot 4 RenderingDevice GLSL 450 Compute Kernel (Stage-3 SRAM)
+// Tiny-NeDO v2 -- Godot 4 RenderingDevice GLSL 450 Compute Kernel (Stage-3 SRAM)
 // Uses universal `unpackHalf2x16()` on packed 22.5 KB `tiny_nedo_v2_w32.f16.bin`
 // so it runs cleanly on Vulkan, Metal (MoltenVK), and D3D12 in Godot 4.3+.
 // Note: For all 8 entry points as precompiled SPIR-V, compile `shaders/slang/tiny_nedo_v2.slang`

@@ -1,6 +1,6 @@
 #[compute]
 #version 450
-// Tiny-NeDO v3 — Godot 4 RenderingDevice GLSL 450 Level-2 Super-Cluster V-Cycle
+// Tiny-NeDO v3 -- Godot 4 RenderingDevice GLSL 450 Level-2 Super-Cluster V-Cycle
 // Dispatched via `push_constant.pass_id` (0=clear, 1=restrict, 2=hop1, 3=hop2, 4=prolong)
 // reading offsets 11272..13383 of `tiny_nedo_v3_w32.f16.bin` (26.8 KB FP16).
 
