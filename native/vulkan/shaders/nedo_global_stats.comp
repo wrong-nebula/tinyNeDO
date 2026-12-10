@@ -1,0 +1,32 @@
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform NedoPC {
+    uint num_verts;
+    uint num_reduce_parts;
+    uint num_clusters;
+    uint centralized;
+} u;
+
+layout(set = 0, binding = 0, std430) buffer StatsBuf { vec4 reduce_stats[]; };
+
+void main() {
+    const float TINY_F32 = 1.17549435e-38;
+    // Keep the encoder's original summation order for reproducible normalization.
+    float g_peak = 0.0, total_free = 0.0;
+    for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+        vec4 st = reduce_stats[p];
+        g_peak = max(g_peak, st.x);
+        total_free += st.z;
+    }
+    float inv_gp = (g_peak > 0.0) ? (1.0 / g_peak) : 1.0;
+    float sq_sum = 0.0;
+    for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+        vec4 st = reduce_stats[p];
+        float r = st.x * inv_gp;
+        sq_sum += st.y * (r * r);
+    }
+    float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
+    reduce_stats[u.num_reduce_parts] = vec4(max(g_peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32));
+}

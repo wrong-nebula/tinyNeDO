@@ -133,6 +133,28 @@ static double median(std::vector<double>& v) {
     return v[v.size() / 2];
 }
 
+struct ProfileField {
+    const char* name;
+    double TinyNedoVulkanProfile::*value;
+};
+
+static const ProfileField profileFields[] = {
+    {"total_ms", &TinyNedoVulkanProfile::total_ms},
+    {"prepare_pred_ms", &TinyNedoVulkanProfile::prepare_pred_ms},
+    {"broadphase_ms", &TinyNedoVulkanProfile::broadphase_ms},
+    {"vgrad_ms", &TinyNedoVulkanProfile::vgrad_ms},
+    {"cloth_tet_rod_ms", &TinyNedoVulkanProfile::cloth_tet_rod_ms},
+    {"contact_grad_ms", &TinyNedoVulkanProfile::contact_grad_ms},
+    {"reduce_ms", &TinyNedoVulkanProfile::nedo_reduce_ms},
+    {"encode_ms", &TinyNedoVulkanProfile::nedo_encode_ms},
+    {"coarse_ms", &TinyNedoVulkanProfile::nedo_coarse_ms},
+    {"super_ms", &TinyNedoVulkanProfile::nedo_super_ms},
+    {"update_ms", &TinyNedoVulkanProfile::nedo_update_ms},
+    {"finish_ms", &TinyNedoVulkanProfile::nedo_finish_ms},
+    {"dat_accept_ms", &TinyNedoVulkanProfile::dat_accept_ms},
+    {"finish_step_ms", &TinyNedoVulkanProfile::finish_step_ms},
+};
+
 int main(int argc, char** argv) {
     const char* weights = (argc > 1) ? argv[1] : TINYNEDO_DEFAULT_WEIGHTS;
     const char* spvDir  = (argc > 2) ? argv[2] : TINYNEDO_DEFAULT_SPV_DIR;
@@ -142,6 +164,11 @@ int main(int argc, char** argv) {
     unsigned long maxSide = (argc > 4) ? std::strtoul(argv[4], &end, 10) : 256u;
     if (maxSide < 33 || maxSide > 256 || (end && *end)) {
         std::fprintf(stderr, "Maximum grid side must be between 33 and 256.\n");
+        return 1;
+    }
+    bool profile = argc > 5 && std::string(argv[5]) == "--profile";
+    if (argc > 6 || (argc > 5 && !profile)) {
+        std::fprintf(stderr, "Usage: bench_vulkan [weights [shaders [output.json [max-grid-side [--profile]]]]]\n");
         return 1;
     }
 
@@ -287,6 +314,11 @@ int main(int argc, char** argv) {
         jf << "    {\"grid\": \"" << side << "x" << side << "\", \"verts\": " << g.desc.num_verts
            << ", \"faces\": " << g.desc.num_faces
            << ", \"auto_mode\": \"" << tinynedo_vulkan_mode_name(tinynedo_vulkan_preferred_mode(s)) << "\"";
+        TinyNedoVulkanMemoryInfo memory{};
+        tinynedo_vulkan_memory_info(s, &memory);
+        jf << ", \"storage_mode\": \"" << (memory.mapped_storage_bytes ? "mapped" : "device") << "\""
+           << ", \"device_local_bytes\": " << memory.device_local_bytes
+           << ", \"mapped_storage_bytes\": " << memory.mapped_storage_bytes;
         for (int mode : modes) {
             jf << ", \"step_" << keys[mode] << "_ms\": " << stepMs[mode]
                << ", \"fwd1_" << keys[mode] << "_ms\": " << fwdMs[mode];
@@ -296,6 +328,35 @@ int main(int argc, char** argv) {
                    << ", \"" << keys[mode] << "_speedup_step_vs_repo\": " << stepMs[0] / stepMs[mode]
                    << ", \"" << keys[mode] << "_speedup_fwd_vs_scalar\": " << fwdMs[1] / fwdMs[mode]
                    << ", \"" << keys[mode] << "_speedup_fwd_vs_repo\": " << fwdMs[0] / fwdMs[mode];
+        }
+        if (profile) {
+            jf << ", \"profile\": {";
+            bool firstMode = true;
+            for (int mode : modes) {
+                TinyNedoVulkanProfile samples[3]{}, result{};
+                sp.mode = mode;
+                for (auto& sample : samples) {
+                    tinynedo_vulkan_reset(s, g.pos.data(), g.pinned.data());
+                    tinynedo_vulkan_profile_step(s, &sp, &sample);
+                }
+                if (!firstMode) jf << ", ";
+                firstMode = false;
+                jf << "\"" << keys[mode] << "\": {";
+                bool firstField = true;
+                for (const auto& field : profileFields) {
+                    std::vector<double> times;
+                    for (const auto& sample : samples) times.push_back(sample.*(field.value));
+                    result.*(field.value) = median(times);
+                    if (!firstField) jf << ", ";
+                    firstField = false;
+                    jf << "\"" << field.name << "\": " << result.*(field.value);
+                }
+                jf << "}";
+                std::printf("  Profile %s: total=%.4f encode=%.4f update=%.4f finish=%.4fms (3-sample per-pass medians)\n",
+                    tinynedo_vulkan_mode_name(mode), result.total_ms, result.nedo_encode_ms,
+                    result.nedo_update_ms, result.nedo_finish_ms);
+            }
+            jf << "}";
         }
         jf << "}";
 

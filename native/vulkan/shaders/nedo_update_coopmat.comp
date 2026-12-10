@@ -8,16 +8,18 @@
 
 // ============================================================================
 // STAGE 3B: Vulkan VK_KHR_cooperative_matrix (8x16x16 FP16->FP32 XMX DPAS)
-//   - Pipeline uses requiredSubgroupSize = 16 -> 4 subgroups per 64-thread WG
-//   - Loads all 12.8 KB Stage-3 weights ONCE per 64 vertices (or 128 verts)
-//   - Each subgroup owns 8 vertices/batch x 2 batches = 16 verts (64 verts/WG)
-//   - Zero inter-subgroup barriers inside the batch loop!
+//   - Pipeline uses requiredSubgroupSize = 16
+//   - Loads all 12.8 KB Stage-3 weights once per workgroup
+//   - Each subgroup owns 8 vertices; no inter-subgroup barriers after weight load
 // ============================================================================
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifndef UPDATE_VERTS
+#define UPDATE_VERTS 32
+#endif
+layout(local_size_x = UPDATE_VERTS * 2, local_size_y = 1, local_size_z = 1) in;
 
 const uint W = 32u;
 const uint HIDDEN = 64u;
-const uint WG_SIZE = 64u;
+const uint WG_SIZE = UPDATE_VERTS * 2u;
 const float NORM_EPS = 1.0e-5;
 const float POOL_SCALE = 4096.0;
 
@@ -52,8 +54,8 @@ layout(set = 0, binding = 7, std430) readonly buffer ClusterBuf { uint cluster_i
 layout(set = 0, binding = 8, std430) readonly buffer CoarseBuf  { float coarse_out[]; };
 
 shared float16_t tg_s3[6436];         // 12,872 B
-shared float16_t s_in[4][8 * 64];     //  4,096 B
-shared float     s_out[4][8 * 64];    //  8,192 B (total = 25,160 B < 48 KB)
+shared float16_t s_in[UPDATE_VERTS / 8][8 * 64];
+shared float     s_out[UPDATE_VERTS / 8][8 * 64];
 
 float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
 float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
@@ -69,7 +71,7 @@ float gelu(float x) { return 0.5 * x * (1.0 + approx_erf(x * 0.7071067811865476)
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint wid = gl_WorkGroupID.x;
-    uint sg = gl_SubgroupID;              // 0..3
+    uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;  // 0..15
 
     for (uint idx = tid; idx < S3_COUNT; idx += WG_SIZE) {
@@ -77,7 +79,7 @@ void main() {
     }
     barrier();
 
-    uint v_base_batch = wid * 32u + sg * 8u;
+    uint v_base_batch = wid * UPDATE_VERTS + sg * 8u;
     if (v_base_batch >= u.num_verts) return;
     uint n_valid = min(8u, u.num_verts - v_base_batch);
 

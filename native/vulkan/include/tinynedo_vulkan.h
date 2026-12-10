@@ -179,8 +179,17 @@ uint64_t tinynedo_vulkan_get_rigid_body_buffer(const TinyNedoVulkanSolver* s);
 uint64_t tinynedo_vulkan_get_ribbon_pos_buffer(const TinyNedoVulkanSolver* s);
 uint64_t tinynedo_vulkan_get_ribbon_norm_buffer(const TinyNedoVulkanSolver* s);
 
-// Returns host-mapped read pointer to pos_curr [N * 4] for mouse ray-picking.
+// Explicit synchronous readback of pos_curr [N * 4], valid until the next call or solver destruction.
+// Normal simulation and rendering do not read positions back to the CPU.
 const float* tinynedo_vulkan_get_pos_ptr(const TinyNedoVulkanSolver* s);
+
+typedef struct TinyNedoVulkanMemoryInfo {
+    uint64_t device_local_bytes; // Storage buffer capacities, excluding allocation padding/images/staging/uniforms.
+    uint64_t mapped_storage_bytes; // Zero in device mode; uniforms/staging are not included.
+} TinyNedoVulkanMemoryInfo;
+
+// TINYNEDO_VK_MEMORY=auto|device|mapped selects storage policy before solver creation.
+void tinynedo_vulkan_memory_info(const TinyNedoVulkanSolver* s, TinyNedoVulkanMemoryInfo* info);
 
 // Reset simulation state back to initial positions and zero velocities.
 void tinynedo_vulkan_reset(TinyNedoVulkanSolver* s, const float* positions, const float* pinned);
@@ -224,6 +233,19 @@ double tinynedo_vulkan_step(
     const TinyNedoVulkanStepParams* params,
     double* out_wall_ms
 );
+
+// Enqueue one complete step without waiting for it. One step may be in flight per solver;
+// subsequent steps, mutations and readbacks wait before reusing its resources.
+// Shared-device callers must synchronize external readers before modifying solver buffers.
+// Rendering on the same queue needs a compute-write -> shader-read dependency.
+void tinynedo_vulkan_step_async(
+    TinyNedoVulkanSolver* s,
+    const TinyNedoVulkanStepParams* params
+);
+
+// Wait for pending solver work and retrieve the latest async/synchronous step's GPU time.
+// Returns zero before the first step. Does not wait for external rendering submissions.
+double tinynedo_vulkan_wait_step(TinyNedoVulkanSolver* s);
 
 // Runs one step with per-pass GPU timestamps for profiling.
 void tinynedo_vulkan_profile_step(

@@ -24,6 +24,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define VK_CHECK(x) do { \
@@ -459,10 +460,26 @@ int main(int argc, char** argv) {
     int initialScene = 0;
     int smokeFrames = 0;
     int initialBackend = TINYNEDO_VK_MODE_AUTO;
+    bool syncStep = false;
+    double maxFps = 0.0;
+    std::string benchmarkJson;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--weights" && i + 1 < argc) weightsPath = argv[++i];
+        if ((a == "--max-fps" || a == "--benchmark-json") && i + 1 == argc) {
+            std::fprintf(stderr, "%s requires a value.\n", a.c_str());
+            return 1;
+        }
+        if (a == "--sync-step") syncStep = true;
+        else if (a == "--benchmark-json" && i + 1 < argc) benchmarkJson = argv[++i];
+        else if (a == "--max-fps" && i + 1 < argc) {
+            char* end = nullptr;
+            maxFps = std::strtod(argv[++i], &end);
+            if (*end || end == argv[i] || !std::isfinite(maxFps) || maxFps <= 0.0 || maxFps > 1000.0) {
+                std::fprintf(stderr, "--max-fps requires a number greater than zero and at most 1000.\n");
+                return 1;
+            }
+        } else if (a == "--weights" && i + 1 < argc) weightsPath = argv[++i];
         else if (a == "--spv" && i + 1 < argc) spvDir = argv[++i];
         else if (a == "--scene" && i + 1 < argc) {
             std::string s = argv[++i];
@@ -487,6 +504,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!benchmarkJson.empty() && smokeFrames <= 12) {
+        std::fprintf(stderr, "--benchmark-json requires --smoke-frames greater than 12 (initial frames are excluded).\n");
+        return 1;
+    }
     if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 1; }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     GLFWwindow* window = glfwCreateWindow(1440, 900, "Tiny-NeDO v3 — Vulkan 1.3 Sandbox", nullptr, nullptr);
@@ -1526,17 +1547,27 @@ int main(int argc, char** argv) {
     auto lastClock = std::chrono::steady_clock::now();
     int frameCounter = 0;
     int titleMode = TINYNEDO_VK_MODE_COUNT;
+    bool simTimingPending = false;
+    std::vector<double> benchmarkFrames, benchmarkEnqueue, benchmarkSim;
+    auto updateSimTiming = [&](double simMs) {
+        st.gpuSimMsSmooth = (st.gpuSimMsSmooth == 0.0) ? simMs : (st.gpuSimMsSmooth * 0.90 + simMs * 0.10);
+    };
 
     while (!glfwWindowShouldClose(window)) {
+        auto frameStart = std::chrono::steady_clock::now();
+        double stepCallMs = 0.0;
+        bool stepped = false;
         glfwPollEvents();
         if (smokeFrames > 0 && frameCounter >= smokeFrames) break;
 
         if (st.pendingSceneIdx >= 0) {
             loadScene(st.pendingSceneIdx);
+            simTimingPending = false;
             st.pendingSceneIdx = -1;
         }
         if (st.resetRequested) {
             loadScene(st.sceneIdx);
+            simTimingPending = false;
             st.resetRequested = false;
         }
         if (st.pendingVsyncToggle || st.fbResized) {
@@ -1556,6 +1587,10 @@ int main(int argc, char** argv) {
 
         // Wait for previous graphics frame BEFORE stepping physics so compute never races graphics
         VK_CHECK(vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX));
+        if (simTimingPending) {
+            updateSimTiming(tinynedo_vulkan_wait_step(solver));
+            simTimingPending = false;
+        }
 
         // Identical fresh state per backend.
         if (st.benchRequested) {
@@ -1653,8 +1688,15 @@ int main(int argc, char** argv) {
             }
 
             auto sp = buildStepParams(st.backendMode);
-            double simMs = tinynedo_vulkan_step(solver, &sp, nullptr);
-            st.gpuSimMsSmooth = (st.gpuSimMsSmooth == 0.0) ? simMs : (st.gpuSimMsSmooth * 0.90 + simMs * 0.10);
+            auto stepStart = std::chrono::steady_clock::now();
+            if (syncStep) {
+                updateSimTiming(tinynedo_vulkan_step(solver, &sp, nullptr));
+            } else {
+                tinynedo_vulkan_step_async(solver, &sp);
+                simTimingPending = true;
+            }
+            stepCallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stepStart).count();
+            stepped = true;
 #ifdef __linux__
             double tNow = glfwGetTime();
             if (tNow - st.lastFreqPoll >= 0.25) {
@@ -2050,6 +2092,19 @@ int main(int argc, char** argv) {
             createSwapchain(st.vsync);
             syncRenderDoneSemaphores();
         }
+        if (!benchmarkJson.empty()) {
+            // Measure completed frame latency, excluding the optional thermal FPS cap.
+            VK_CHECK(vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX));
+            double simMs = tinynedo_vulkan_wait_step(solver);
+            if (simTimingPending) updateSimTiming(simMs);
+            simTimingPending = false;
+            if (frameCounter >= 12 && stepped) {
+                benchmarkFrames.push_back(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - frameStart).count());
+                benchmarkEnqueue.push_back(stepCallMs);
+                benchmarkSim.push_back(simMs);
+            }
+        }
 
         // Frame timing
         auto now = std::chrono::steady_clock::now();
@@ -2060,6 +2115,49 @@ int main(int argc, char** argv) {
             st.fpsSmooth = 1000.0 / std::max(st.frameMsSmooth, 0.1);
         }
         frameCounter++;
+        if (maxFps > 0.0) {
+            auto deadline = frameStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(1.0 / maxFps));
+            std::this_thread::sleep_until(deadline);
+        }
+    }
+    int exitStatus = 0;
+    if (!benchmarkJson.empty()) {
+        if (benchmarkFrames.empty()) {
+            std::fprintf(stderr, "No completed simulation frames were benchmarked.\n");
+            exitStatus = 1;
+        } else {
+            auto med = [](std::vector<double> values) {
+                std::sort(values.begin(), values.end());
+                return values[values.size() / 2];
+            };
+            double frameMs = med(benchmarkFrames), callMs = med(benchmarkEnqueue), gpuMs = med(benchmarkSim);
+            int mode = st.backendMode == TINYNEDO_VK_MODE_AUTO ?
+                tinynedo_vulkan_preferred_mode(solver) : st.backendMode;
+            TinyNedoVulkanMemoryInfo memory{};
+            tinynedo_vulkan_memory_info(solver, &memory);
+            const char* datInit = std::getenv("TINYNEDO_VK_DAT_INIT");
+            const char* updateVerts = std::getenv("TINYNEDO_VK_UPDATE_VERTS");
+            std::ofstream json(benchmarkJson);
+            json << "{\n  \"scene\": \"" << kScenes[st.sceneIdx].id << "\", \"async\": " << (syncStep ? "false" : "true")
+                 << ",\n  \"device\": \"" << tinynedo_vulkan_device_name(solver)
+                 << "\", \"backend\": \"" << tinynedo_vulkan_mode_name(mode) << "\""
+                 << ",\n  \"vertices\": " << scene.N << ", \"substeps\": " << st.substeps << ", \"iterations\": " << st.iterations
+                 << ", \"max_fps\": " << maxFps << ", \"vsync\": " << (st.vsync ? "true" : "false")
+                 << ",\n  \"mapped_storage_bytes\": " << memory.mapped_storage_bytes
+                 << ", \"dat_init\": \"" << (datInit ? datInit : "separate")
+                 << "\", \"update_vertices\": " << (updateVerts ? updateVerts : "32")
+                 << ", \"samples\": " << benchmarkFrames.size()
+                 << ",\n  \"frame_wall_ms\": " << frameMs << ", \"step_call_ms\": " << callMs
+                 << ", \"sim_gpu_ms\": " << gpuMs << "\n}\n";
+            json.flush();
+            if (!json.good()) {
+                std::fprintf(stderr, "Cannot write benchmark JSON: %s\n", benchmarkJson.c_str());
+                exitStatus = 1;
+            }
+            std::printf("RENDER %s %s frame=%.6fms step-call=%.6fms sim-gpu=%.6fms\n",
+                kScenes[st.sceneIdx].id, syncStep ? "sync" : "async", frameMs, callMs, gpuMs);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2117,5 +2215,5 @@ int main(int argc, char** argv) {
     vkDestroyInstance(instance, nullptr);
     glfwDestroyWindow(window);
     glfwTerminate();
-    return 0;
+    return exitStatus;
 }

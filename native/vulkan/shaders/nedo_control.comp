@@ -1,0 +1,48 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform NedoPC {
+    uint num_verts;
+    uint num_reduce_parts;
+    uint num_clusters;
+    uint centralized;
+} u;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { float16_t weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer PoolAccBuf { int pool_acc[]; };
+layout(set = 0, binding = 2, std430) buffer LogScaleBuf { vec4 log_scale[]; };
+
+shared float sh[32];
+
+float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
+float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
+
+void main() {
+    uint o = gl_LocalInvocationID.x;
+    float inv_n = 1.0 / (4096.0 * float(max(u.num_verts, 1u)));
+    float acc = float(weights[8996u + o]);
+    for (uint k = 0u; k < 32u; ++k)
+        acc = fma(float(pool_acc[k]) * inv_n, float(weights[7972u + k * 32u + o]), acc);
+    sh[o] = silu(acc);
+    barrier();
+
+    if (o == 0u) {
+        vec3 z = vec3(float(weights[9156u]), float(weights[9157u]), float(weights[9158u]));
+        for (uint k = 0u; k < 32u; ++k) {
+            float v = sh[k];
+            uint row = 9028u + k * 4u;
+            z.x = fma(v, float(weights[row]), z.x);
+            z.y = fma(v, float(weights[row + 1u]), z.y);
+            z.z = fma(v, float(weights[row + 2u]), z.z);
+        }
+        vec3 ctrl = vec3(2.0 * safe_tanh(z.x * 0.5) - 1.0,
+                         2.0 * safe_tanh(z.y * 0.5) - 1.0,
+                         2.0 * safe_tanh(z.z * 0.5) - 1.0);
+        vec3 next_ls = clamp(log_scale[0].xyz + ctrl, vec3(-11.5), vec3(0.5));
+        log_scale[1] = vec4(next_ls, 0.0);
+        log_scale[2] = vec4(exp(next_ls), 0.0);
+    }
+}

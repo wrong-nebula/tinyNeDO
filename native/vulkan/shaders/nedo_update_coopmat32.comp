@@ -9,7 +9,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 64) in;
+#ifndef UPDATE_VERTS
+#define UPDATE_VERTS 32
+#endif
+layout(local_size_x = UPDATE_VERTS * 2) in;
 
 #ifdef COOPMAT2
 const uint TILE_N = 32u;
@@ -50,8 +53,8 @@ layout(set = 0, binding = 7, std430) readonly buffer ClusterBuf { uint cluster_i
 layout(set = 0, binding = 8, std430) readonly buffer CoarseBuf { float coarse_out[]; };
 
 shared float16_t tg_s3[6436];
-shared float16_t s_in[2][ROWS * 64];
-shared float s_out[2][ROWS * 64];
+shared float16_t s_in[UPDATE_VERTS / 16][ROWS * 64];
+shared float s_out[UPDATE_VERTS / 16][ROWS * 64];
 
 float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
 float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
@@ -68,10 +71,10 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
-    for (uint k = tid; k < 6436u; k += 64u) tg_s3[k] = weights[1536u + k];
+    for (uint k = tid; k < 6436u; k += UPDATE_VERTS * 2u) tg_s3[k] = weights[1536u + k];
     barrier();
 
-    uint base = gl_WorkGroupID.x * 32u + sg * ROWS;
+    uint base = gl_WorkGroupID.x * UPDATE_VERTS + sg * ROWS;
     if (base >= u.num_verts) return;
     uint valid = min(ROWS, u.num_verts - base);
     for (uint row = 0u; row < ROWS; ++row) {

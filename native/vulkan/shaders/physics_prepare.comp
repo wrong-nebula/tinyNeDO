@@ -1,5 +1,6 @@
 #version 450
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const bool FUSED_DAT_INIT = false;
 
 struct Capsule {
     vec4 p0_r;
@@ -55,6 +56,7 @@ layout(set = 0, binding = 4, std430) buffer InertialBuf   { vec4 inertial[]; };
 layout(set = 0, binding = 5, std430) buffer CandidateBuf  { vec4 candidate[]; };
 layout(set = 0, binding = 6, std430) buffer PredDispBuf   { vec4 pred_disp[]; };
 layout(set = 0, binding = 7, std430) readonly buffer PinTargetsBuf { vec4 pin_targets[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer FracBuf { uint frac_u32[]; };
 
 vec4 eval_capsule_sdf(vec3 p, vec3 a, vec3 b, float r) {
     vec3 ab = b - a;
@@ -89,6 +91,7 @@ vec4 eval_box_sdf(vec3 p) {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= sim.num_verts) return;
+    if (FUSED_DAT_INIT) frac_u32[i] = floatBitsToUint(1.0);
     vec4 p = pos_curr[i];
     vec4 v = vel_curr[i];
     bool pinned = v.w > 0.5;

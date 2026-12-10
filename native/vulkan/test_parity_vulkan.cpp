@@ -161,9 +161,103 @@ static bool testForwardModes(const TinyNedoVulkanMeshDesc& desc, const char* wei
     return ok;
 }
 
-static bool testMatrixTileTails(const char* weights, const char* spv) {
+static bool testStorageTransfers(const TinyNedoVulkanMeshDesc& desc, const char* weights, const char* spv) {
+    auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
+    const size_t count = size_t(desc.num_verts) * 4;
+    const size_t bytes = count * sizeof(float);
+    TinyNedoVulkanMemoryInfo memory{};
+    tinynedo_vulkan_memory_info(solver, &memory);
+    bool ok = memory.device_local_bytes > 0;
+    const char* policy = std::getenv("TINYNEDO_VK_MEMORY");
+    if (policy && std::strcmp(policy, "device") == 0) ok &= memory.mapped_storage_bytes == 0;
+    if (policy && std::strcmp(policy, "mapped") == 0)
+        ok &= memory.mapped_storage_bytes == memory.device_local_bytes;
+
+    const float* snapshot = tinynedo_vulkan_get_pos_ptr(solver);
+    ok &= std::memcmp(snapshot, desc.positions, bytes) == 0;
+    std::vector<float> moved(desc.positions, desc.positions + count);
+    for (uint32_t i = 0; i < desc.num_verts; ++i) moved[i * 4 + 1] += 0.25f;
+    tinynedo_vulkan_reset(solver, moved.data(), desc.pinned);
+    // A snapshot remains valid across solver updates, until the next readback.
+    ok &= std::memcmp(snapshot, desc.positions, bytes) == 0;
+    ok &= std::memcmp(tinynedo_vulkan_get_pos_ptr(solver), moved.data(), bytes) == 0;
+    ok &= std::memcmp(tinynedo_vulkan_get_pos_ptr(solver), moved.data(), bytes) == 0;
+
+    TinyNedoVulkanStepParams p{};
+    p.substeps = 1;
+    p.iterations = 2;
+    p.dt = 1.0f / 60.0f;
+    p.floor_y = -100.0f;
+    p.mode = TINYNEDO_VK_MODE_SCALAR_F16;
+    p.use_pin_targets = 1;
+    std::vector<float> grad(count, 1.0f);
+    tinynedo_vulkan_eval_grad_only(solver, &p, grad.data());
+    for (uint32_t i = 0; i < desc.num_verts; ++i)
+        for (uint32_t k = 0; k < 3; ++k)
+            ok &= std::isfinite(grad[i * 4 + k]) && std::fabs(grad[i * 4 + k]) < 1e-6f;
+
+    std::vector<float> targets(count, 0.0f);
+    targets[0] = moved[0];
+    targets[1] = 2.0f;
+    targets[2] = moved[2];
+    targets[3] = 1.0f;
+    float expectedPin[3] = {targets[0], targets[1], targets[2]};
+    tinynedo_vulkan_set_pin_targets(solver, targets.data(), desc.num_verts);
+    std::fill(targets.begin(), targets.end(), 0.0f);
+    tinynedo_vulkan_step(solver, &p, nullptr);
+    snapshot = tinynedo_vulkan_get_pos_ptr(solver);
+    for (uint32_t k = 0; k < 3; ++k)
+        ok &= std::isfinite(snapshot[k]) && std::fabs(snapshot[k] - expectedPin[k]) < 1e-6f;
+
+    p.gravity = 9.81f;
+    tinynedo_vulkan_reset(solver, moved.data(), desc.pinned);
+    tinynedo_vulkan_step(solver, &p, nullptr);
+    snapshot = tinynedo_vulkan_get_pos_ptr(solver);
+    std::vector<float> stepped(snapshot, snapshot + count);
+    for (uint32_t k = 0; k < 3; ++k) ok &= stepped[k] == moved[k];
+    tinynedo_vulkan_reset(solver, moved.data(), desc.pinned);
+    TinyNedoVulkanProfile profile{};
+    tinynedo_vulkan_profile_step(solver, &p, &profile);
+    ok &= std::memcmp(stepped.data(), tinynedo_vulkan_get_pos_ptr(solver), bytes) == 0;
+    std::vector<float> syncPositions;
+    for (bool async : {false, true}) {
+        tinynedo_vulkan_reset(solver, moved.data(), desc.pinned);
+        for (uint32_t frame = 0; frame < 5; ++frame) {
+            p.substeps = frame % 2 + 1;
+            p.iterations = frame % 3 + 1;
+            p.dt = (frame % 2 ? 1.0f : 2.0f) / 120.0f;
+            p.mode = int(frame % TINYNEDO_VK_MODE_COUNT);
+            p.sphere_pos[0] = 100.0f + float(frame);
+            p.sphere_pos[3] = 0.1f;
+            if (async) tinynedo_vulkan_step_async(solver, &p);
+            else tinynedo_vulkan_step(solver, &p, nullptr);
+        }
+        snapshot = tinynedo_vulkan_get_pos_ptr(solver);
+        if (!async) syncPositions.assign(snapshot, snapshot + count);
+        else ok &= std::memcmp(syncPositions.data(), snapshot, bytes) == 0;
+    }
+    double deferredMs = tinynedo_vulkan_wait_step(solver);
+    ok &= std::isfinite(deferredMs) && deferredMs > 0.0;
+    tinynedo_vulkan_step_async(solver, &p);
+    TinyNedoVulkanCapsule cap{};
+    tinynedo_vulkan_set_capsules(solver, &cap, 1);
+    tinynedo_vulkan_step_async(solver, &p);
+    tinynedo_vulkan_reset(solver, moved.data(), desc.pinned);
+    ok &= std::memcmp(tinynedo_vulkan_get_pos_ptr(solver), moved.data(), bytes) == 0;
+    std::printf("[%s] Storage/reset/pins/readback/profile (N=%u): %llu device-local bytes, %llu mapped\n",
+        ok ? "PASS" : "FAIL", desc.num_verts,
+        static_cast<unsigned long long>(memory.device_local_bytes),
+        static_cast<unsigned long long>(memory.mapped_storage_bytes));
+    tinynedo_vulkan_step_async(solver, &p);
+    tinynedo_vulkan_destroy(solver);
+    return ok;
+}
+
+static bool testMatrixTileTails(const char* weights, const char* spv, bool storageOnly) {
     bool ok = true;
-    for (uint32_t n : {1u, 15u, 16u, 17u, 31u, 32u, 33u}) {
+    for (uint32_t n : {1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 1023u, 1024u, 1025u}) {
+        if (storageOnly && n != 33u && n != 1025u) continue;
         std::vector<float> positions(n * 4, 0.0f), pinned(n, 0.0f);
         std::vector<uint32_t> row(n + 1), neighbors(n), clusters(n, 0u);
         for (uint32_t i = 0; i < n; ++i) {
@@ -188,6 +282,7 @@ static bool testMatrixTileTails(const char* weights, const char* spv) {
         desc.coarse_row_ptr = coarseRow;
         desc.coarse_neighbors = &coarseNeighbor;
         desc.coarse_nnz = 1;
+        if (n == 33u || n == 1025u) ok &= testStorageTransfers(desc, weights, spv);
         ok &= testForwardModes(desc, weights, spv, "Matrix tile tails");
     }
     return ok;
@@ -347,15 +442,25 @@ int main(int argc, char** argv) {
         return 1;
     }
     int mode = int(requestedMode);
+    bool storageOnly = argc > 4 && std::strcmp(argv[4], "--storage-only") == 0;
+    if (argc > 5 || (argc > 4 && !storageOnly)) {
+        std::fprintf(stderr, "Usage: test_parity_vulkan [weights [shaders [mode [--storage-only]]]]\n");
+        return 1;
+    }
 
     bool allOk = true;
+    if (storageOnly) {
+        allOk = testMatrixTileTails(weights, spv, true);
+        std::printf("\n=== STORAGE SUITE: %s ===\n", allOk ? "ALL PASSED" : "FAILED");
+        return allOk ? 0 : 1;
+    }
     allOk &= testRestPoseZeroForce("sphere3",    weights, spv, 1e-4f);
     allOk &= testRestPoseZeroForce("jelly",      weights, spv, 1e-3f);
     allOk &= testRestPoseZeroForce("trampoline", weights, spv, 1e-3f);
     auto sc = tn_scene::buildPresetScene("trampoline");
     auto desc = sc.toMeshDesc();
     allOk &= testForwardModes(desc, weights, spv, "3-Level v3 Forward");
-    allOk &= testMatrixTileTails(weights, spv);
+    allOk &= testMatrixTileTails(weights, spv, false);
     allOk &= testTrajectory("sphere3",     weights, spv, 120, mode);
     allOk &= testTrajectory("jelly",       weights, spv, 180, mode);
     allOk &= testTrajectory("trampoline",  weights, spv, 120, mode);

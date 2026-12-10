@@ -3,6 +3,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const bool FUSED_DAT_INIT = false;
 
 const uint W = 32u;
 const float MIN_LOG_SCALE = -11.5;
@@ -18,7 +19,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint _pad0;
+    uint centralized;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { float16_t weights[]; };
@@ -27,6 +28,7 @@ layout(set = 0, binding = 2, std430) buffer LogScaleBuf         { vec4 log_scale
 layout(set = 0, binding = 3, std430) writeonly buffer UpdateBuf { vec4 update_out[]; };
 layout(set = 0, binding = 4, std430) readonly buffer DirBuf     { vec4 dir_buf[]; };
 layout(set = 0, binding = 5, std430) readonly buffer PoolAccBuf { int pool_acc[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer FracBuf { uint frac_u32[]; };
 
 shared vec3 tg_next_scale;
 
@@ -39,35 +41,40 @@ void main() {
     uint wid = gl_WorkGroupID.x;
 
     if (tid == 0u) {
-        float inv_n = 1.0 / (POOL_SCALE * float(max(u.num_verts, 1u)));
-        float pooled[32];
-        for (uint c = 0u; c < W; ++c) {
-            pooled[c] = float(pool_acc[c]) * inv_n;
+        if (u.centralized != 0u) {
+            tg_next_scale = log_scale[2].xyz;
+        } else {
+            float inv_n = 1.0 / (POOL_SCALE * float(max(u.num_verts, 1u)));
+            float pooled[32];
+            for (uint c = 0u; c < W; ++c) {
+                pooled[c] = float(pool_acc[c]) * inv_n;
+            }
+            float sh[32];
+            for (uint o = 0u; o < W; ++o) {
+                float acc = float(weights[OFF_S1_B + o]);
+                for (uint k = 0u; k < W; ++k) acc = fma(pooled[k], float(weights[OFF_S1_W + k * W + o]), acc);
+                sh[o] = silu(acc);
+            }
+            vec3 z = vec3(float(weights[OFF_S2_B]), float(weights[OFF_S2_B + 1u]), float(weights[OFF_S2_B + 2u]));
+            for (uint k = 0u; k < W; ++k) {
+                float v = sh[k];
+                uint row = OFF_S2_W + k * 4u;
+                z.x = fma(v, float(weights[row]), z.x);
+                z.y = fma(v, float(weights[row + 1u]), z.y);
+                z.z = fma(v, float(weights[row + 2u]), z.z);
+            }
+            vec3 ctrl = vec3(2.0 * safe_tanh(z.x * 0.5) - 1.0,
+                             2.0 * safe_tanh(z.y * 0.5) - 1.0,
+                             2.0 * safe_tanh(z.z * 0.5) - 1.0);
+            vec3 next_ls = clamp(log_scale[0].xyz + ctrl, vec3(MIN_LOG_SCALE), vec3(MAX_LOG_SCALE));
+            if (wid == 0u) log_scale[1] = vec4(next_ls, 0.0);
+            tg_next_scale = exp(next_ls);
         }
-        float sh[32];
-        for (uint o = 0u; o < W; ++o) {
-            float acc = float(weights[OFF_S1_B + o]);
-            for (uint k = 0u; k < W; ++k) acc = fma(pooled[k], float(weights[OFF_S1_W + k * W + o]), acc);
-            sh[o] = silu(acc);
-        }
-        vec3 z = vec3(float(weights[OFF_S2_B]), float(weights[OFF_S2_B + 1u]), float(weights[OFF_S2_B + 2u]));
-        for (uint k = 0u; k < W; ++k) {
-            float v = sh[k];
-            uint row = OFF_S2_W + k * 4u;
-            z.x = fma(v, float(weights[row]), z.x);
-            z.y = fma(v, float(weights[row + 1u]), z.y);
-            z.z = fma(v, float(weights[row + 2u]), z.z);
-        }
-        vec3 ctrl = vec3(2.0 * safe_tanh(z.x * 0.5) - 1.0,
-                         2.0 * safe_tanh(z.y * 0.5) - 1.0,
-                         2.0 * safe_tanh(z.z * 0.5) - 1.0);
-        vec3 next_ls = clamp(log_scale[0].xyz + ctrl, vec3(MIN_LOG_SCALE), vec3(MAX_LOG_SCALE));
-        if (wid == 0u) log_scale[1] = vec4(next_ls, 0.0);
-        tg_next_scale = exp(next_ls);
     }
     barrier();
 
     if (i < u.num_verts) {
+        if (FUSED_DAT_INIT) frac_u32[i] = floatBitsToUint(1.0);
         float free_mask = (raw_grad[i].w < 0.5) ? 1.0 : 0.0;
         vec4 d = dir_buf[i];
         update_out[i] = vec4(tg_next_scale * d.xyz * free_mask, free_mask);
