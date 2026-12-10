@@ -27,7 +27,7 @@
     }
   },
   "hardware": {
-    "_about": "Real GPUs (measured: Apple M1, WebGPU on Metal and native Metal).",
+    "_about": "Real GPUs (measured: Apple M1, WebGPU on Metal and native Metal; NVIDIA Tesla T4, native CUDA).",
     "default": {
       "first_frame_max_mm": 0.5,
       "late_extent_mm": 100
@@ -40,7 +40,7 @@
     }
   },
   "variants": {
-    "_about": "Variants that keep network activations in FP16 (Vulkan v_buf, Metal simdgroup_matrix inputs): a different precision class for the forward pass.",
+    "_about": "Variants that keep network activations in FP16 (Vulkan v_buf, Metal simdgroup_matrix and CUDA wmma inputs): a different precision class for the forward pass. cuda-scalar keeps FP32 activations, but native/cuda builds with --use_fast_math, so its forward error is larger than the other FP32 variants. A tagged result directory (<backend>-<variant>-<tag>) uses the limits of <backend>-<variant>.",
     "vulkan-glsl450": {
       "kernel_forward_rel": 0.002,
       "kernel_forward_small_rel": 0.004,
@@ -55,6 +55,14 @@
       "kernel_forward_rel": 0.01,
       "kernel_forward_small_rel": 0.008,
       "kernel_log_scale_abs": 0.0005
+    },
+    "cuda-wmma": {
+      "kernel_forward_rel": 0.01,
+      "kernel_forward_small_rel": 0.008,
+      "kernel_log_scale_abs": 0.0005
+    },
+    "cuda-scalar": {
+      "kernel_forward_rel": 0.0001
     }
   }
 }

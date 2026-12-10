@@ -35,6 +35,23 @@ node conformance/compare.mjs --require metal-scalar,metal-mma,webgpu-f32,webgpu-
 CI runs these steps on GitHub's macOS runner, an Apple M1 virtual machine whose Metal device
 is "Apple Paravirtual device".
 
+CUDA runs on a Google Colab GPU, driven from your machine with the
+[Colab CLI](https://github.com/googlecolab/colab-cli) (sign in once with `colab sessions`):
+
+```bash
+conformance/run_cuda_colab.sh --runs 4   # cuda-scalar, cuda-wmma on a T4 (--gpu to change)
+```
+
+It uploads the scene packs, `native/cuda`, [`run_cuda.py`](run_cuda.py) and the FP16 weights to a
+new session, builds the extension there, runs the suite, downloads the results into
+`out/results/cuda-*`, stops the session and runs `compare.mjs`. With `--runs 2` or more it also
+checks that every later run is bit-identical to the first: CUDA scatters gradients in fixed
+point ([`grad_fixed.cuh`](../native/cuda/csrc/grad_fixed.cuh)), so the summation order does
+not change the result. A run takes about a minute and a T4 costs about 1.2 Colab compute units
+an hour. With a local NVIDIA GPU, PyTorch and nvcc,
+run `python conformance/run_cuda.py conformance/out/packs conformance/out/results` instead.
+CUDA is not on CI: GitHub's hosted runners have no NVIDIA GPU.
+
 ## What is covered
 
 | Backend variant | What runs | Weights | Activations |
@@ -48,6 +65,8 @@ is "Apple Paravirtual device".
 | `vulkan-coopmat`, `vulkan-coopmat2` | run automatically when the device supports them (lavapipe does not) | FP16 | FP16 |
 | `metal-scalar` (macOS) | native Metal, scalar path | FP16 | FP32 |
 | `metal-mma` (macOS) | native Metal, `simdgroup_matrix` path | FP16 | FP16 inputs |
+| `cuda-scalar` (Colab) | native CUDA, scalar path, built with `--use_fast_math` | FP16 | FP32 |
+| `cuda-wmma` (Colab) | native CUDA, Tensor Core `wmma` path | FP16 | FP16 inputs |
 
 Scenes ([`scenes.mjs`](scenes.mjs)), all on the v3 3-level V-cycle:
 
@@ -65,7 +84,7 @@ removed from `engine.js`, those scenes fail a late check (`cloth_capsule`: exten
 `cloth_two_layer`: 656 vertices through the other layer). `jelly_tet`'s mean strain moved by
 0.044, which failed its limit of the time (0.02) but not today's (0.05, see Tolerances); its
 trajectory still depends on self-contact.
-A backend without self-contact (Metal) may skip the trajectory of those scenes only; it
+A backend without self-contact (Metal, CUDA) may skip the trajectory of those scenes only; it
 still runs their kernel tests.
 
 ## How a run works
@@ -75,7 +94,7 @@ still runs their kernel tests.
    targets), and fixed inputs for the kernel tests. All backends read the same bytes, so
    mesh building and backend defaults cannot differ.
 2. Each runner ([`run_webgpu.mjs`](run_webgpu.mjs), [`conformance_vulkan.cpp`](../native/vulkan/conformance_vulkan.cpp),
-   [`conformance_metal.mm`](../native/metal/conformance_metal.mm)) writes one result file per
+   [`conformance_metal.mm`](../native/metal/conformance_metal.mm), [`run_cuda.py`](run_cuda.py)) writes one result file per
    scene into `out/results/<backend>-<variant>/`.
 3. [`compare.mjs`](compare.mjs) checks every result file against the goldens. There are two,
    one per weight file: [`goldens/f32`](goldens/f32) from `webgpu-f32` and
@@ -104,46 +123,59 @@ still runs their kernel tests.
 ### Tolerances
 
 Every limit in [`tolerances.json`](tolerances.json) is a multiple (about 2 to 6) of the
-worst value measured across all variants and scenes, on three platforms: Mesa lavapipe
+worst value measured across all variants and scenes, on four platforms: Mesa lavapipe
 25.2.8 in Docker on Apple M1 (`LP_NUM_THREADS=1`), Mesa lavapipe 26.2.4 on the x86 GitHub
-runners, and an Apple M1 GPU (WebGPU on Metal and native Metal). Lookups go
+runners, an Apple M1 GPU (WebGPU on Metal and native Metal), and an NVIDIA
+Tesla T4 on Google Colab (native CUDA 13.0, driver 580.82). Lookups go
 default < scene < hardware < variant.
 
 **Kernel tests.** Variants fall into two precision classes. FP32 activations:
 
-| Check | Limit | lavapipe | Apple M1 WebGPU | Apple M1 Metal scalar |
-| :--- | :--- | :--- | :--- | :--- |
-| `forward` | `3e-5` | `2.6e-6` | `8.1e-6` | `6.9e-6` |
-| `forward.small` | `1.5e-4` | `4.7e-6` | `4.8e-5` | `5.1e-5` |
-| `*.log_scale` | `1e-4` | `4.8e-6` | `1.6e-5` | `1.7e-5` |
-| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1.5e-6` | `1.5e-6` |
+| Check | Limit | lavapipe | Apple M1 WebGPU | Apple M1 Metal scalar | T4 `cuda-scalar` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `forward` | `3e-5` (`cuda-scalar`: `1e-4`) | `2.6e-6` | `8.1e-6` | `6.9e-6` | `2.8e-5` |
+| `forward.small` | `1.5e-4` | `4.7e-6` | `4.8e-5` | `5.1e-5` | `3.2e-5` |
+| `*.log_scale` | `1e-4` | `4.8e-6` | `1.6e-5` | `1.7e-5` | `1.5e-5` |
+| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1.5e-6` | `1.5e-6` | `1.5e-6` |
+
+`cuda-scalar` keeps FP32 activations, but `native/cuda` is built with `--use_fast_math`
+(approximate `exp`, `erf` and division), so its `forward` is about four times further from the
+golden than the other FP32 variants and gets its own limit. The flag is the backend's own build
+setting and is left as it is.
 
 FP16 activations (the variants in `tolerances.json` → `variants`):
 
-| Check | Vulkan limit | Vulkan on lavapipe | `metal-mma` limit | `metal-mma` on M1 |
-| :--- | :--- | :--- | :--- | :--- |
-| `forward` | `2e-3` | `4.6e-4` | `1e-2` | `3.2e-3` |
-| `forward.small` | `4e-3` | `1.1e-3` | `8e-3` | `2.4e-3` |
-| `*.log_scale` | `5e-4` | `1.3e-4` | `5e-4` | `5.2e-5` |
-| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1e-5` | `1.5e-6` |
+| Check | Vulkan limit | Vulkan on lavapipe | `metal-mma`, `cuda-wmma` limit | `metal-mma` on M1 | `cuda-wmma` on T4 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `forward` | `2e-3` | `4.6e-4` | `1e-2` | `3.2e-3` | `3.2e-3` |
+| `forward.small` | `4e-3` | `1.1e-3` | `8e-3` | `2.4e-3` | `2.4e-3` |
+| `*.log_scale` | `5e-4` | `1.3e-4` | `5e-4` | `5.2e-5` | `8.3e-5` |
+| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1e-5` | `1.5e-6` | `1.5e-6` |
 
-**Trajectories.** Every run is reproducible, and the differences come only from the
-variant, the shader compiler and the CPU. Real GPUs round differently from lavapipe (fused
-multiply-adds, fast math on Metal), so their results spread further from the goldens; those
-devices get the `hardware` limits.
+A tagged result directory (`<backend>-<variant>-<tag>`, e.g. a repeat run) gets the limits of
+`<backend>-<variant>`.
 
-| Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 |
-| :--- | :--- | :--- | :--- | :--- |
-| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.085` mm | `0.5` mm | `0.179` mm |
-| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0016` mm | `0.5` mm | `0.239` mm |
-| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.163` mm |
-| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00006` mm | `0.05` mm | `0.011` mm |
-| `late.centroid` | `40` mm | `9.9` / `24.2` mm | `40` mm | `12.8` mm |
-| `late.extent` | `80` mm | `22.7` / `73.9` mm | `100` mm | `47.6` mm |
-| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0016` | `0.004` | `0.00086` |
-| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.045` | `0.05` | `0.045` |
-| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.081` / `1.401` | same | `1.078` / `1.406` |
-| `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` |
+**Trajectories.** Every run is reproducible across all four backends (WebGPU, Vulkan, Metal and
+CUDA sum gradients in fixed point), and the differences come only from the variant, the shader
+compiler and the CPU. Real GPUs round differently from lavapipe (fused multiply-adds, fast math
+on Metal and CUDA), so their results spread further from the goldens; those devices get the
+`hardware` limits.
+
+| Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 | Tesla T4 (CUDA) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.085` mm | `0.5` mm | `0.179` mm | `0.175` mm |
+| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0016` mm | `0.5` mm | `0.239` mm | `0.107` mm (sphere) |
+| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.163` mm | skipped |
+| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00006` mm | `0.05` mm | `0.011` mm | skipped |
+| `late.centroid` | `40` mm | `9.9` / `24.2` mm | `40` mm | `12.8` mm | `10.4` mm |
+| `late.extent` | `80` mm | `22.7` / `73.9` mm | `100` mm | `47.6` mm | `45.7` mm |
+| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0016` | `0.004` | `0.00086` | `0.0006` |
+| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.045` | `0.05` | `0.045` | skipped |
+| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.081` / `1.401` | same | `1.078` / `1.406` | `1.08` / skipped |
+| `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` | `0` |
+
+CUDA, like Metal, has no self-contact, so it runs the trajectories of `cloth_hang`,
+`cloth_sphere` and `cloth_pin_drag` only (the "skipped" cells; their kernel tests run).
 
 The lavapipe goldens are recorded in Docker on arm64; the x86 CI column is the difference
 from them on the GitHub runner (AMD EPYC, Mesa 26.2.4, LLVM 22). Most of it is CPU and LLVM
@@ -226,7 +258,7 @@ platform with no recorded hashes, a strict run passes and leaves a warning annot
 ### What the suite catches
 
 Each row is a deliberate one-line break, run through the suite on lavapipe (Metal rows on
-an Apple M1) and then reverted. Every break also changes the fingerprints, so on CI each
+an Apple M1, CUDA rows on a Tesla T4) and then reverted. Every break also changes the fingerprints, so on CI each
 one fails `fingerprint` as well; the second column lists what catches it beyond that.
 
 | Break | Caught by (besides `fingerprint`) |
@@ -250,6 +282,9 @@ one fails `fingerprint` as well; the second column lists what catches it beyond 
 | `tiny_nedo_v2.metal`: membrane force × 1.02 | `gradient` on `metal-scalar` and `metal-mma` |
 | `tiny_nedo_v2.metal`: epsilon `1e-5` → `1e-3` | `forward.small` on both Metal variants (`0.016` to `0.026`), `forward` on `metal-scalar` |
 | `conformance_metal.mm`: trajectory skipped for every scene | `trajectory skipped, but this scene does not need self-contact` |
+| `tiny_nedo_cuda.cu`: v3 level skipped (`if (false && b.num_supers > 0)`) | `forward` (`0.11` to `0.27`) and `forward.small` on every scene, `frame1` on both CUDA variants |
+| `tiny_nedo_cuda.cu`: gravity × 1.02 in the vertex gradient | `gradient` on four scenes (`3.0e-5` to `4.3e-3`); on `cloth_sphere` and `cloth_capsule` contact dominates the perturbed state and it stays under the limit (`9.4e-7`) |
+| `run_cuda.py`: pin targets one frame late | `frame1` (`8.3` mm) and `inv.pinned` (`6.7` mm) on `cloth_pin_drag`, both CUDA variants |
 
 Six breaks are caught by the fingerprint only: EE disabled, the in-iteration VT
 truncation removed, the same-layer test in the VT broadphase made unconditional, the
@@ -337,6 +372,10 @@ variant to `--require` in `run.sh` or the CI job that runs it.
 - **Determinism on real GPUs on CI.** Repeated runs on an Apple M1 are bit-identical, and
   CI's macOS runner gives the same bits as a local M1 (its fingerprints are recorded), but
   CI's Metal job has no rerun or strict fingerprint check yet.
-- **CUDA, Unity, Godot and Unreal.** CUDA still sums the gradient with float atomics.
+- **CUDA on CI, and on NVIDIA GPUs other than the T4.** CUDA runs on Colab by hand
+  (`run_cuda_colab.sh`), and its limits were measured on a Tesla T4 (sm_75) only. The batched
+  RL engine (`tiny_nedo_batched_cuda.cu`) is not covered by the conformance suite: it is a
+  cloth-folding environment with its own energy terms, grippers and rewards.
+- **Unity, Godot and Unreal.**
 - **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
   any real GPU.

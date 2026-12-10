@@ -1,6 +1,8 @@
 // ============================================================================
-// Tiny-NeDO v2 — Native NVIDIA CUDA FP16 Tensor Core (`wmma`) + CUDA Graphs
+// Tiny-NeDO v2/v3 — Native NVIDIA CUDA FP16 Tensor Core (`wmma`) + CUDA Graphs
 // ============================================================================
+// - v3 (13,384 weights) adds the level-2 super-cluster V-cycle between the two
+//   coarse hops, as in the WGSL (`tiny_nedo_v3_super.wgsl`) and Metal backends.
 // - Entire Stage-1 (3.0 KB) and Stage-3 (12.8 KB) `half` weights resident in SM
 //   shared memory (`__shared__ __half`), ALL activations & accumulators in FP32.
 // - `nedo_update_wmma`: 4 warps/block (128 threads) = 64 vertices/block,
@@ -11,6 +13,7 @@
 //   SDF (constant cache) + kinematic moving bone pins + Planar-DAT clamping.
 // ============================================================================
 #include "tiny_nedo_cuda.h"
+#include "grad_fixed.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -52,6 +55,8 @@ static constexpr uint32_t OFF_S2_W   = 9028u;
 static constexpr uint32_t OFF_S2_B   = 9156u;
 static constexpr uint32_t OFF_WC1_W  = 9160u;
 static constexpr uint32_t OFF_WC2_W  = 10216u;
+static constexpr uint32_t OFF_WS1_W  = 11272u; // v3 only: level-2 hop 1 (32x32 + 32)
+static constexpr uint32_t OFF_WS2_W  = 12328u; // v3 only: level-2 hop 2 (32x32 + 32)
 
 __constant__ TinyNedoCudaCapsule c_capsules[32];
 __constant__ uint32_t c_num_capsules;
@@ -82,10 +87,10 @@ __device__ __forceinline__ float soft_clip(float x) { return 10.0f * safe_tanh(x
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-fminf(fmaxf(x, -20.0f), 20.0f))); }
 __device__ __forceinline__ float gelu_exact(float x) { return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f)); }
 
-__device__ __forceinline__ void add_grad3(float* grad, uint32_t v_idx, float3 g) {
-    atomicAdd(&grad[v_idx * 4u + 0u], g.x);
-    atomicAdd(&grad[v_idx * 4u + 1u], g.y);
-    atomicAdd(&grad[v_idx * 4u + 2u], g.z);
+// Scatters g into vertex v_idx's fixed-point accumulator (grad_fixed.cuh): the sum does not
+// depend on the order in which threads arrive.
+__device__ __forceinline__ void add_grad3(unsigned long long* grad_acc, uint32_t v_idx, float3 g) {
+    grad_fix_add3(grad_acc, v_idx, g);
 }
 
 __device__ __forceinline__ float3 eval_contact_and_friction(
@@ -184,7 +189,7 @@ __global__ void k_vertex_grad_sdf(
     CudaSimArgs s,
     const float4* pos_curr, const float4* vel_curr,
     const float4* inertial, const float4* candidate,
-    float4* grad
+    float4* grad, unsigned long long* grad_acc
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.num_verts) return;
@@ -224,6 +229,14 @@ __global__ void k_vertex_grad_sdf(
         }
     }
     grad[i] = make_float4(g.x, g.y, g.z, pinned_f);
+    grad_fix_clear(grad_acc, i);
+}
+
+// Adds the scattered fixed-point sums to the vertex terms, after every scatter.
+__global__ void k_grad_resolve(uint32_t num_verts, float4* grad, const unsigned long long* grad_acc) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_verts) return;
+    grad[i] = grad_fix_resolve(grad[i], grad_acc, i);
 }
 
 __device__ __forceinline__ float3 normal_deriv(float3 n, float len, float3 g) {
@@ -234,7 +247,7 @@ __global__ void k_cloth_elastic_grad(
     CudaSimArgs s,
     const uint4* faces, const float4* face_dm, const float* face_area,
     const uint4* hinges, const float* hinge_w,
-    const float4* vel_curr, const float4* candidate, float* grad
+    const float4* vel_curr, const float4* candidate, unsigned long long* grad_acc
 ) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < s.num_faces) {
@@ -288,9 +301,9 @@ __global__ void k_cloth_elastic_grad(
                     g_aero = (-1.0f / 3.0f) * (fd + fl);
                 }
             }
-            add_grad3(grad, f.x, -g1 - g2 + g_aero);
-            add_grad3(grad, f.y, g1 + g_aero);
-            add_grad3(grad, f.z, g2 + g_aero);
+            add_grad3(grad_acc, f.x, -g1 - g2 + g_aero);
+            add_grad3(grad_acc, f.y, g1 + g_aero);
+            add_grad3(grad_acc, f.z, g2 + g_aero);
         }
     }
 
@@ -316,10 +329,10 @@ __global__ void k_cloth_elastic_grad(
                 float3 ge = normal_deriv(t, el, ds * cr);
                 float3 ga = cross3(b, g1), gb = cross3(g1, a);
                 float3 gc = cross3(d, g2), gd = cross3(g2, c);
-                add_grad3(grad, h.x, -ga - gb);
-                add_grad3(grad, h.y, -gc - gd);
-                add_grad3(grad, h.z, ga + gd - ge);
-                add_grad3(grad, h.w, gb + gc + ge);
+                add_grad3(grad_acc, h.x, -ga - gb);
+                add_grad3(grad_acc, h.y, -gc - gd);
+                add_grad3(grad_acc, h.z, ga + gd - ge);
+                add_grad3(grad_acc, h.w, gb + gc + ge);
             }
         }
     }
@@ -327,7 +340,7 @@ __global__ void k_cloth_elastic_grad(
 
 __global__ void k_tet_elastic_grad(
     uint32_t num_tets, const uint4* tets, const float4* tet_dm, const float4* tet_mat,
-    const float4* candidate, float* grad
+    const float4* candidate, unsigned long long* grad_acc
 ) {
     uint32_t ti = blockIdx.x * blockDim.x + threadIdx.x;
     if (ti >= num_tets) return;
@@ -351,10 +364,10 @@ __global__ void k_tet_elastic_grad(
     float3 g1 = r0.x * p0 + r0.y * p1 + r0.z * p2;
     float3 g2 = r1.x * p0 + r1.y * p1 + r1.z * p2;
     float3 g3 = r2.x * p0 + r2.y * p1 + r2.z * p2;
-    add_grad3(grad, t.x, -g1 - g2 - g3);
-    add_grad3(grad, t.y, g1);
-    add_grad3(grad, t.z, g2);
-    add_grad3(grad, t.w, g3);
+    add_grad3(grad_acc, t.x, -g1 - g2 - g3);
+    add_grad3(grad_acc, t.y, g1);
+    add_grad3(grad_acc, t.z, g2);
+    add_grad3(grad_acc, t.w, g3);
 }
 
 // ============================================================================
@@ -547,6 +560,80 @@ __global__ void k_nedo_prolong(uint32_t N, const uint32_t* cid, float* h0_buf, c
     if (i >= N) return;
     uint32_t vb = i * W, cb = cid[i] * W;
     for (uint32_t o = 0; o < W; ++o) h0_buf[vb + o] += cout[cb + o];
+}
+
+// ============================================================================
+// v3 LEVEL 2: super-clusters (between coarse hop 1 and coarse hop 2)
+// ============================================================================
+__global__ void k_super_clear(uint32_t S, int32_t* super_acc) {
+    uint32_t i = blockIdx.x * WG_SIZE + threadIdx.x;
+    if (i < S * W) super_acc[i] = 0;
+}
+
+__global__ void k_super_restrict(uint32_t C, const uint32_t* super_id, const float* ch, int32_t* super_acc) {
+    uint32_t c = blockIdx.x * WG_SIZE + threadIdx.x;
+    if (c >= C) return;
+    uint32_t cb = c * W, sb = super_id[c] * W;
+    for (uint32_t o = 0; o < W; ++o) atomicAdd(&super_acc[sb + o], __float2int_rn(ch[cb + o] * POOL_SCALE));
+}
+
+__global__ void k_super_hop1(
+    uint32_t S, const __half* weights, const float* sinv,
+    const uint32_t* srow, const uint32_t* snbr, const int32_t* sacc, float* sh
+) {
+    __shared__ __half s_w[1056];
+    for (uint32_t idx = threadIdx.x; idx < 1056u; idx += WG_SIZE) s_w[idx] = weights[OFF_WS1_W + idx];
+    __syncthreads();
+    uint32_t s = blockIdx.x * WG_SIZE + threadIdx.x;
+    if (s >= S) return;
+    uint32_t st = srow[s], en = srow[s + 1u];
+    float inv_d = 1.0f / float(max(en - st, 1u));
+    float sm[32] = {};
+    for (uint32_t e = st; e < en; ++e) {
+        uint32_t nb = snbr[e];
+        float sc = sinv[nb] / POOL_SCALE;
+        uint32_t nb_b = nb * W;
+        for (uint32_t o = 0; o < W; ++o) sm[o] += float(sacc[nb_b + o]) * sc;
+    }
+    for (uint32_t o = 0; o < W; ++o) sm[o] *= inv_d;
+    uint32_t ob = s * W;
+    for (uint32_t o = 0; o < W; ++o) {
+        float acc = __half2float(s_w[1024u + o]);
+        for (uint32_t k = 0; k < W; ++k) acc = fmaf(sm[k], __half2float(s_w[k * W + o]), acc);
+        sh[ob + o] = silu(acc);
+    }
+}
+
+__global__ void k_super_hop2(
+    uint32_t S, const __half* weights,
+    const uint32_t* srow, const uint32_t* snbr, const float* sh, float* sout
+) {
+    __shared__ __half s_w[1056];
+    for (uint32_t idx = threadIdx.x; idx < 1056u; idx += WG_SIZE) s_w[idx] = weights[OFF_WS2_W + idx];
+    __syncthreads();
+    uint32_t s = blockIdx.x * WG_SIZE + threadIdx.x;
+    if (s >= S) return;
+    uint32_t st = srow[s], en = srow[s + 1u];
+    float inv_d = 1.0f / float(max(en - st, 1u));
+    float sm[32] = {};
+    for (uint32_t e = st; e < en; ++e) {
+        uint32_t nb_b = snbr[e] * W;
+        for (uint32_t o = 0; o < W; ++o) sm[o] += sh[nb_b + o];
+    }
+    for (uint32_t o = 0; o < W; ++o) sm[o] *= inv_d;
+    uint32_t ob = s * W;
+    for (uint32_t o = 0; o < W; ++o) {
+        float acc = __half2float(s_w[1024u + o]);
+        for (uint32_t k = 0; k < W; ++k) acc = fmaf(sm[k], __half2float(s_w[k * W + o]), acc);
+        sout[ob + o] = acc;
+    }
+}
+
+__global__ void k_super_prolong(uint32_t C, const uint32_t* super_id, float* ch, const float* sout) {
+    uint32_t c = blockIdx.x * WG_SIZE + threadIdx.x;
+    if (c >= C) return;
+    uint32_t cb = c * W, sb = super_id[c] * W;
+    for (uint32_t o = 0; o < W; ++o) ch[cb + o] += sout[sb + o];
 }
 
 // ============================================================================
@@ -967,6 +1054,17 @@ void tinynedo_cuda_forward_launch(const TinyNedoCudaBuffers& b, int use_wmma, cu
     k_nedo_restrict<<<wgV, 64, 0, stream>>>(b.num_verts, b.d_cluster_id, b.d_v, b.d_coarse_acc);
     k_nedo_coarse1<<<wgC, 64, 0, stream>>>(
         b.num_clusters, w, b.d_cluster_inv, b.d_coarse_row, b.d_coarse_nbr, b.d_coarse_acc, b.d_coarse_h);
+    if (b.num_supers > 0) {
+        uint32_t wgS = (b.num_supers + 63u) / 64u;
+        uint32_t wgSW = (b.num_supers * W + 63u) / 64u;
+        k_super_clear<<<wgSW, 64, 0, stream>>>(b.num_supers, b.d_super_acc);
+        k_super_restrict<<<wgC, 64, 0, stream>>>(b.num_clusters, b.d_super_id, b.d_coarse_h, b.d_super_acc);
+        k_super_hop1<<<wgS, 64, 0, stream>>>(
+            b.num_supers, w, b.d_super_inv, b.d_super_row, b.d_super_nbr, b.d_super_acc, b.d_super_h);
+        k_super_hop2<<<wgS, 64, 0, stream>>>(
+            b.num_supers, w, b.d_super_row, b.d_super_nbr, b.d_super_h, b.d_super_out);
+        k_super_prolong<<<wgC, 64, 0, stream>>>(b.num_clusters, b.d_super_id, b.d_coarse_h, b.d_super_out);
+    }
     k_nedo_coarse2<<<wgC, 64, 0, stream>>>(
         b.num_clusters, w, b.d_coarse_row, b.d_coarse_nbr, b.d_coarse_h, b.d_coarse_out);
     k_nedo_prolong<<<wgV, 64, 0, stream>>>(b.num_verts, b.d_cluster_id, b.d_h0, b.d_coarse_out);
@@ -986,14 +1084,10 @@ void tinynedo_cuda_forward_launch(const TinyNedoCudaBuffers& b, int use_wmma, cu
         reinterpret_cast<const float4*>(b.d_dir), b.d_pool_acc);
 }
 
-void tinynedo_cuda_step_launch(const TinyNedoCudaBuffers& b, const TinyNedoCudaStepParams& p, cudaStream_t stream) {
-    uint32_t substeps = p.substeps ? p.substeps : 2u;
-    uint32_t iterations = p.iterations ? p.iterations : 8u;
-    float dt = p.dt / float(substeps);
+// Kernel arguments for one substep of length `dt`.
+static CudaSimArgs make_sim_args(const TinyNedoCudaBuffers& b, const TinyNedoCudaStepParams& p, float dt) {
     float bulk = p.mu + p.ka;
     float slope = (bulk * (1.0e-10f - 1.0f) - p.mu) / 2.0e-10f;
-    float safe_r = p.query_radius * 0.45f;
-
     CudaSimArgs s{};
     s.num_verts = b.num_verts; s.num_faces = b.num_faces; s.num_hinges = b.num_hinges; s.num_tets = b.num_tets;
     s.dt = dt; s.gravity = p.gravity; s.damping = p.damping; s.mu = p.mu; s.bulk = bulk; s.stretch_slope = slope;
@@ -1005,10 +1099,45 @@ void tinynedo_cuda_step_launch(const TinyNedoCudaBuffers& b, const TinyNedoCudaS
     s.sphere_r = p.sphere_pos[3];
     s.sphere_vel = make_float3(p.sphere_vel[0], p.sphere_vel[1], p.sphere_vel[2]);
     s.use_pin_targets = b.has_pin_targets;
+    return s;
+}
 
+// The physics gradient at d_candidate: inertia + gravity + colliders, cloth elasticity, tets.
+static void launch_physics_grad(const TinyNedoCudaBuffers& b, const CudaSimArgs& s, cudaStream_t stream) {
     uint32_t wgV = (b.num_verts + 63u) / 64u;
     uint32_t wgEl = ((b.num_faces > b.num_hinges ? b.num_faces : b.num_hinges) + 63u) / 64u;
     uint32_t wgT = (b.num_tets + 63u) / 64u;
+    k_vertex_grad_sdf<<<wgV, 64, 0, stream>>>(
+        s, reinterpret_cast<const float4*>(b.d_pos_curr), reinterpret_cast<const float4*>(b.d_vel_curr),
+        reinterpret_cast<const float4*>(b.d_inertial), reinterpret_cast<const float4*>(b.d_candidate),
+        reinterpret_cast<float4*>(b.d_grad), b.d_grad_acc);
+    if (b.num_faces > 0 || b.num_hinges > 0) {
+        k_cloth_elastic_grad<<<wgEl, 64, 0, stream>>>(
+            s, reinterpret_cast<const uint4*>(b.d_faces), reinterpret_cast<const float4*>(b.d_face_dm),
+            b.d_face_area, reinterpret_cast<const uint4*>(b.d_hinges), b.d_hinge_w,
+            reinterpret_cast<const float4*>(b.d_vel_curr), reinterpret_cast<const float4*>(b.d_candidate),
+            b.d_grad_acc);
+    }
+    if (b.num_tets > 0) {
+        k_tet_elastic_grad<<<wgT, 64, 0, stream>>>(
+            b.num_tets, reinterpret_cast<const uint4*>(b.d_tets), reinterpret_cast<const float4*>(b.d_tet_dm),
+            reinterpret_cast<const float4*>(b.d_tet_mat), reinterpret_cast<const float4*>(b.d_candidate), b.d_grad_acc);
+    }
+    k_grad_resolve<<<wgV, 64, 0, stream>>>(b.num_verts, reinterpret_cast<float4*>(b.d_grad), b.d_grad_acc);
+}
+
+void tinynedo_cuda_eval_grad_launch(const TinyNedoCudaBuffers& b, const TinyNedoCudaStepParams& p, cudaStream_t stream) {
+    uint32_t substeps = p.substeps ? p.substeps : 2u;
+    launch_physics_grad(b, make_sim_args(b, p, p.dt / float(substeps)), stream);
+}
+
+void tinynedo_cuda_step_launch(const TinyNedoCudaBuffers& b, const TinyNedoCudaStepParams& p, cudaStream_t stream) {
+    uint32_t substeps = p.substeps ? p.substeps : 2u;
+    uint32_t iterations = p.iterations ? p.iterations : 8u;
+    float dt = p.dt / float(substeps);
+    float safe_r = p.query_radius * 0.45f;
+    CudaSimArgs s = make_sim_args(b, p, dt);
+    uint32_t wgV = (b.num_verts + 63u) / 64u;
 
     for (uint32_t sub = 0; sub < substeps; ++sub) {
         k_prepare_step<<<wgV, 64, 0, stream>>>(
@@ -1021,22 +1150,7 @@ void tinynedo_cuda_step_launch(const TinyNedoCudaBuffers& b, const TinyNedoCudaS
             reinterpret_cast<float4*>(b.d_candidate), reinterpret_cast<const float4*>(b.d_pred_disp));
 
         for (uint32_t it = 0; it < iterations; ++it) {
-            k_vertex_grad_sdf<<<wgV, 64, 0, stream>>>(
-                s, reinterpret_cast<const float4*>(b.d_pos_curr), reinterpret_cast<const float4*>(b.d_vel_curr),
-                reinterpret_cast<const float4*>(b.d_inertial), reinterpret_cast<const float4*>(b.d_candidate),
-                reinterpret_cast<float4*>(b.d_grad));
-            if (b.num_faces > 0 || b.num_hinges > 0) {
-                k_cloth_elastic_grad<<<wgEl, 64, 0, stream>>>(
-                    s, reinterpret_cast<const uint4*>(b.d_faces), reinterpret_cast<const float4*>(b.d_face_dm),
-                    b.d_face_area, reinterpret_cast<const uint4*>(b.d_hinges), b.d_hinge_w,
-                    reinterpret_cast<const float4*>(b.d_vel_curr), reinterpret_cast<const float4*>(b.d_candidate),
-                    b.d_grad);
-            }
-            if (b.num_tets > 0) {
-                k_tet_elastic_grad<<<wgT, 64, 0, stream>>>(
-                    b.num_tets, reinterpret_cast<const uint4*>(b.d_tets), reinterpret_cast<const float4*>(b.d_tet_dm),
-                    reinterpret_cast<const float4*>(b.d_tet_mat), reinterpret_cast<const float4*>(b.d_candidate), b.d_grad);
-            }
+            launch_physics_grad(b, s, stream);
             tinynedo_cuda_forward_launch(b, p.use_wmma, stream);
             k_dat_apply_and_accept<<<wgV, 64, 0, stream>>>(
                 b.num_verts, safe_r, s.floor_y, s.sphere_pos, s.sphere_r,

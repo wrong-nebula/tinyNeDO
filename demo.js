@@ -19,6 +19,7 @@ import { loadMeshFile, normalizeMesh, packObstacleMeshBuffers } from "./mesh_io.
 import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
 import { encodeSubsteps } from "./step_sequence.js";
 import { Broadphase, createBroadphasePipelines } from "./broadphase.js";
+import { SmokeSolver } from "./smoke.js";
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
@@ -826,15 +827,19 @@ function buildScene(preset, customData = null) {
 
 // --- WebGPU Engine + Renderer ---
 class TinyNedoDemo {
-  constructor(device, context, format, shaders, weightBytes, hasF16, isV3 = false, ppoPolicy = null) {
+  constructor(device, context, format, shaders, weightBytes, hasF16, isV3 = false, ppoPolicy = null, smokeWeightBytes = null) {
     this.device = device;
     this.context = context;
     this.format = format;
     this.shaders = shaders;
     this.weightBytes = weightBytes;
+    this.smokeWeightBytes = smokeWeightBytes;
     this.hasF16 = hasF16;
     this.isV3 = isV3;
     this.ppoPolicy = ppoPolicy;
+    this.smokeActive = false;
+    this.smoke = null;
+    this._smokeLastDom = null;
 
     this.state = {
       preset: "sphere3",
@@ -968,6 +973,34 @@ class TinyNedoDemo {
     this.pClearNorm = cp(mNorm, "clear_normals");
     this.pAccumNorm = cp(mNorm, "accum_normals");
     this.pFinalNorm = cp(mNorm, "finalize_normals");
+
+    // 2D & 3D Eulerian Smoke Solver (reuses the exact Tiny-NeDO v3 V-cycle pipelines above)
+    if (this.smokeWeightBytes && this.shaders.smokeSim && this.shaders.smokeRender) {
+      this.smoke = new SmokeSolver(
+        dev,
+        this.format,
+        {
+          pNedoReduce: this.pNedoReduce,
+          pNedoEncode: this.pNedoEncode,
+          pNedoRestrict: this.pNedoRestrict,
+          pNedoCoarse1: this.pNedoCoarse1,
+          pSuperClear: this.pSuperClear,
+          pSuperRestrict: this.pSuperRestrict,
+          pSuperHop1: this.pSuperHop1,
+          pSuperHop2: this.pSuperHop2,
+          pSuperProlong: this.pSuperProlong,
+          pNedoCoarse2: this.pNedoCoarse2,
+          pNedoProlong: this.pNedoProlong,
+          pNedoUpdate: this.pNedoUpdate,
+          pNedoFinish: this.pNedoFinish,
+        },
+        this.smokeWeightBytes,
+        this.hasF16,
+        this.shaders.smokeSim,
+        this.shaders.smokeRender,
+      );
+      this._shaderModules.push(...this.smoke._shaderModules);
+    }
 
     // Render pipelines: Group 0 (scene/geometry) + Group 1 (1024x1024 PCF shadow map)
     this.bglRend = dev.createBindGroupLayout({ entries: [un(0), ro(1), ro(2), ro(3), ro(4), ro(5)] });
@@ -1163,6 +1196,22 @@ class TinyNedoDemo {
   }
 
   loadScene(preset, customData = null) {
+    if ((preset === "smoke2d" || preset === "smoke3d") && this.smoke) {
+      this.smokeActive = true;
+      this.state.preset = preset;
+      this.state.simTime = 0;
+      this.state.pullActive = false;
+      this.state.colDragActive = false;
+      this.smoke.loadMode(preset);
+      if (preset === "smoke3d") {
+        this.camera.target = [0, 0.48, 0];
+        this.camera.dist = 1.92;
+        this.camera.yaw = 0.52;
+        this.camera.pitch = 0.26;
+      }
+      return;
+    }
+    this.smokeActive = false;
     const mesh = buildScene(preset, customData);
     this.mesh = mesh;
     this.state.preset = preset;
@@ -1789,7 +1838,129 @@ class TinyNedoDemo {
     };
   }
 
+  smokePointerToDomain(ndcX, ndcY, aspect) {
+    if (!this.smoke) return null;
+    if (this.smoke.mode === "smoke2d") {
+      const halfExtent = 0.88;
+      const u = (ndcX * aspect / halfExtent) * 0.5 + 0.5;
+      const v = (ndcY / halfExtent) * 0.5 + 0.5;
+      if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+      return [u, v, 0.5];
+    }
+    const ray = this.screenRay(ndcX, ndcY, aspect);
+    const center = [0, 0.5, 0];
+    const planeN = vec3Norm(vec3Sub(ray.origin, center));
+    const denom = vec3Dot(ray.dir, planeN);
+    if (Math.abs(denom) < 1e-4) return null;
+    const t = vec3Dot(vec3Sub(center, ray.origin), planeN) / denom;
+    if (t <= 0.05) return null;
+    const hp = vec3Add(ray.origin, vec3Scale(ray.dir, t));
+    const u = Math.max(0.06, Math.min(0.94, hp[0] + 0.5));
+    const v = Math.max(0.06, Math.min(0.94, hp[1]));
+    const w = Math.max(0.06, Math.min(0.94, hp[2] + 0.5));
+    return [u, v, w];
+  }
+
+  beginSmokeDrag(ndcX, ndcY, aspect, shiftKey) {
+    if (!this.smoke) return "orbit";
+    const dom = this.smokePointerToDomain(ndcX, ndcY, aspect);
+    if (this.smoke.mode === "smoke2d") {
+      if (!dom) return "orbit";
+      const dObs = Math.hypot(dom[0] - this.smoke.obs.x, dom[1] - this.smoke.obs.y);
+      if (this.state.mode === "collider" || dObs < this.smoke.obs.r * 1.25) {
+        this._smokeLastDom = dom;
+        return "smoke_obs";
+      }
+      this._smokeLastDom = dom;
+      this.smoke.brush.active = true;
+      this.smoke.brush.x = dom[0];
+      this.smoke.brush.y = dom[1];
+      this.smoke.brush.z = 0.5;
+      this.smoke.brush.vx = 0;
+      this.smoke.brush.vy = 0.8;
+      this.smoke.brush.vz = 0;
+      return "smoke_brush";
+    }
+    // 3D smoke: orbit by default; Drag Collider moves obstacle sphere; Pinch / Shift+drag injects 3D smoke
+    if (this.state.mode === "collider" && dom) {
+      const ray = this.screenRay(ndcX, ndcY, aspect);
+      const obsW = [this.smoke.obs.x - 0.5, this.smoke.obs.y, this.smoke.obs.z - 0.5];
+      const toC = vec3Sub(obsW, ray.origin);
+      const t = vec3Dot(toC, ray.dir);
+      const proj = vec3Add(ray.origin, vec3Scale(ray.dir, t));
+      if (t > 0.1 && vec3Len(vec3Sub(obsW, proj)) <= this.smoke.obs.r * 1.6) {
+        this._smokeLastDom = dom;
+        return "smoke_obs";
+      }
+    }
+    if ((this.state.mode === "pull" || shiftKey) && dom) {
+      this._smokeLastDom = dom;
+      this.smoke.brush.active = true;
+      this.smoke.brush.x = dom[0];
+      this.smoke.brush.y = dom[1];
+      this.smoke.brush.z = dom[2];
+      this.smoke.brush.vx = 0;
+      this.smoke.brush.vy = 0.6;
+      this.smoke.brush.vz = 0;
+      return "smoke_brush";
+    }
+    return "orbit";
+  }
+
+  moveSmokeDrag(ndcX, ndcY, aspect, dragKind) {
+    if (!this.smoke) return;
+    const dom = this.smokePointerToDomain(ndcX, ndcY, aspect);
+    if (!dom) return;
+    const prev = this._smokeLastDom || dom;
+    const dx = dom[0] - prev[0];
+    const dy = dom[1] - prev[1];
+    const dz = dom[2] - prev[2];
+    this._smokeLastDom = dom;
+    if (dragKind === "smoke_obs") {
+      const m = this.smoke.obs.r + 0.04;
+      this.smoke.obs.x = Math.max(m, Math.min(1 - m, dom[0]));
+      this.smoke.obs.y = Math.max(m, Math.min(1 - m, dom[1]));
+      if (this.smoke.mode === "smoke3d") {
+        this.smoke.obs.z = Math.max(m, Math.min(1 - m, dom[2]));
+      }
+    } else if (dragKind === "smoke_brush") {
+      const scale = this.smoke.mode === "smoke3d" ? 28.0 : 55.0;
+      this.smoke.brush.active = true;
+      this.smoke.brush.x = dom[0];
+      this.smoke.brush.y = dom[1];
+      this.smoke.brush.z = dom[2];
+      this.smoke.brush.vx = Math.max(-3.0, Math.min(3.0, dx * scale));
+      this.smoke.brush.vy = Math.max(-3.0, Math.min(3.0, dy * scale + 0.25));
+      this.smoke.brush.vz = Math.max(-3.0, Math.min(3.0, dz * scale));
+    }
+  }
+
+  endSmokeDrag() {
+    if (this.smoke) this.smoke.brush.active = false;
+    this._smokeLastDom = null;
+  }
+
   frame(width, height, forceStep = false) {
+    if (this.smokeActive && this.smoke) {
+      const st = this.state;
+      const doSim = !st.paused || forceStep;
+      const aspect = width / Math.max(height, 1);
+      const { eye } = this.getCameraMatrices(aspect);
+      const fwd = vec3Norm(vec3Sub(this.camera.target, eye));
+      const right = vec3Norm(vec3Cross(fwd, [0, 1, 0]));
+      const up = vec3Cross(right, fwd);
+      const camBasis = { eye, fwd, right, up, tanHalfFov: Math.tan(21 * Math.PI / 180) };
+
+      const enc = this.device.createCommandEncoder();
+      if (doSim) {
+        this.smoke.step(enc, st.iterations, st.windSpeed);
+        st.simTime += 1.0 / 60.0;
+      }
+      this.smoke.render(enc, this.context.getCurrentTexture().createView(), width, height, camBasis, st.wireframe);
+      this.device.queue.submit([enc.finish()]);
+      return;
+    }
+
     this.ensureDepth(width, height);
     const mesh = this.mesh;
     const st = this.state;
@@ -2256,7 +2427,10 @@ async function boot() {
     return;
   }
 
-  const [physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render, ppoPolicy] = await Promise.all([
+  const [
+    physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render,
+    smokeSim, smokeRender, ppoPolicy, smokeWeightBytes,
+  ] = await Promise.all([
     fetch("./shaders/physics_grad.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/tet_grad.wgsl", noCache).then((r) => r.text()),
     fetch(nedoShaderUrl, noCache).then((r) => r.text()),
@@ -2270,13 +2444,18 @@ async function boot() {
     fetch("./shaders/upsample_cage.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/normals.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/render.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/smoke_sim.wgsl", noCache).then((r) => (r.ok ? r.text() : null)).catch(() => null),
+    fetch("./shaders/smoke_render.wgsl", noCache).then((r) => (r.ok ? r.text() : null)).catch(() => null),
     fetch("./weights/ppo_fold_policy.json", noCache).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    fetch(`./weights/tiny_nedo_v3_smoke_joint_w32.${ext}.bin`, noCache)
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .catch(() => null),
   ]);
 
   const demo = new TinyNedoDemo(
     device, context, format,
-    { physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render },
-    weightBytes, hasF16, isV3, ppoPolicy,
+    { physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render, smokeSim, smokeRender },
+    weightBytes, hasF16, isV3, ppoPolicy, smokeWeightBytes,
   );
   window.__tinyNedoDemo = demo;
 
@@ -2326,6 +2505,10 @@ async function boot() {
     dragging = true; lastX = e.clientX; lastY = e.clientY;
     const aspect = canvas.width / Math.max(canvas.height, 1);
     const [nx, ny] = toNdc(e);
+    if (demo.smokeActive) {
+      dragMode = e.button === 0 ? demo.beginSmokeDrag(nx, ny, aspect, e.shiftKey) : "orbit";
+      return;
+    }
     if (e.button === 0 && demo.state.mode === "collider") {
       dragMode = demo.beginColliderDrag(nx, ny, aspect) ? "collider" : "orbit";
     } else if (e.button === 0 && (demo.state.mode === "pull" || e.shiftKey)) {
@@ -2338,7 +2521,10 @@ async function boot() {
   canvas.addEventListener("pointermove", (e) => {
     if (!dragging) return;
     const aspect = canvas.width / Math.max(canvas.height, 1);
-    if (dragMode === "collider") {
+    if (dragMode === "smoke_obs" || dragMode === "smoke_brush") {
+      const [nx, ny] = toNdc(e);
+      demo.moveSmokeDrag(nx, ny, aspect, dragMode);
+    } else if (dragMode === "collider") {
       const [nx, ny] = toNdc(e);
       demo.moveColliderDrag(nx, ny, aspect);
     } else if (dragMode === "pull") {
@@ -2351,7 +2537,7 @@ async function boot() {
       demo.camera.pitch = Math.max(0.06, Math.min(1.45, demo.camera.pitch + dy * 0.006));
     }
   });
-  const endDrag = () => { dragging = false; demo.endPull(); demo.endColliderDrag(); };
+  const endDrag = () => { dragging = false; demo.endPull(); demo.endColliderDrag(); demo.endSmokeDrag(); };
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -2374,6 +2560,13 @@ async function boot() {
   };
 
   const updateMeshBadge = () => {
+    if (demo.smokeActive && demo.smoke?.grid) {
+      const g = demo.smoke.grid;
+      const kind = g.is3d ? `${g.nx}³ 3D Volumetric` : `${g.nx}×${g.ny} 2D Eulerian`;
+      statMesh.textContent = `${g.N.toLocaleString()} cells (${g.C}/${g.S2} cl) · ${kind}`;
+      syncUpsampleBtn();
+      return;
+    }
     const m = demo.mesh;
     const rendTris = m.rods ? Math.floor(m.rods.ribbonVertCount / 3) : (demo.state.upsample ? m.fineF : m.F);
     const extraStr = m.T > 0 ? ` · ${m.T.toLocaleString()} tets` : (m.rods ? ` · ${m.rods.numStrands} strands` : "");
@@ -2557,8 +2750,13 @@ async function boot() {
       const fps = 1000 / emaDt;
       statFps.textContent = `${fps.toFixed(1)} FPS`;
       statMs.textContent = `${emaDt.toFixed(1)} ms (${encodeMs.toFixed(2)} ms JS)`;
-      const eeTag = demo.state.enableEE ? "VT+EE" : "VT";
-      statSim.textContent = `${demo.state.substeps}×1/${demo.state.substeps * 60}s · ${demo.state.iterations} iters · ${eeTag}`;
+      if (demo.smokeActive) {
+        const nIt = Math.max(4, Math.min(demo.state.iterations, 20));
+        statSim.textContent = `1×60Hz · ${nIt} iters · Tiny-NeDO v3 Poisson (26.8 KB)`;
+      } else {
+        const eeTag = demo.state.enableEE ? "VT+EE" : "VT";
+        statSim.textContent = `${demo.state.substeps}×1/${demo.state.substeps * 60}s · ${demo.state.iterations} iters · ${eeTag}`;
+      }
       statTime.textContent = `t = ${demo.state.simTime.toFixed(2)} s`;
     }
     requestAnimationFrame(tick);
