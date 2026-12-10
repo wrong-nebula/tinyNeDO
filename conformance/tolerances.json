@@ -51,6 +51,16 @@
       "kernel_forward_small_rel": 0.004,
       "kernel_log_scale_abs": 0.0005
     },
+    "vulkan-coopmat": {
+      "kernel_forward_rel": 0.01,
+      "kernel_forward_small_rel": 0.008,
+      "kernel_log_scale_abs": 0.0005
+    },
+    "vulkan-coopmat2": {
+      "kernel_forward_rel": 0.01,
+      "kernel_forward_small_rel": 0.008,
+      "kernel_log_scale_abs": 0.0005
+    },
     "metal-mma": {
       "kernel_forward_rel": 0.01,
       "kernel_forward_small_rel": 0.008,

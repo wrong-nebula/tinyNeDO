@@ -26,6 +26,7 @@ import { create, globals } from "webgpu";
 import { TinyNedoWebGPUSolver } from "../engine.js";
 import { decodeTnpk, writeTnpk, textRecord, fnv1a64Words } from "./lib/tnpk.mjs";
 import { capsulesAtFrame, pinTargetsAtFrame } from "./scenes.mjs";
+import { checkSubgroupReduction } from "./subgroup_reduction.mjs";
 
 Object.assign(globalThis, globals);
 
@@ -279,6 +280,11 @@ async function main() {
     const weights = loadWeights(variant);
     const solverOpts = { hasF16: variant.hasF16, hasSubgroups: variant.hasSubgroups };
     const outDir = join(args.out, `webgpu-${vName}${args.tag ? "-" + args.tag : ""}`);
+
+    if (variant.hasSubgroups) {
+      await checkSubgroupReduction(device, shaders.nedo);
+      console.log(`[ok] webgpu-${vName}: subgroup reduction with contiguous and interleaved local IDs`);
+    }
 
     for (const id of sceneIds) {
       const t0 = performance.now();
