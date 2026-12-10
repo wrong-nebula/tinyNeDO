@@ -44,8 +44,11 @@ conformance/run_cuda_colab.sh --runs 4   # cuda-scalar, cuda-wmma on a T4 (--gpu
 
 It uploads the scene packs, `native/cuda`, [`run_cuda.py`](run_cuda.py) and the FP16 weights to a
 new session, builds the extension there, runs the suite, downloads the results into
-`out/results/cuda-*`, stops the session and runs `compare.mjs`. A run takes about a minute and
-a T4 costs about 1.2 Colab compute units an hour. With a local NVIDIA GPU, PyTorch and nvcc,
+`out/results/cuda-*`, stops the session and runs `compare.mjs`. With `--runs 2` or more it also
+checks that every later run is bit-identical to the first: CUDA scatters gradients in fixed
+point ([`grad_fixed.cuh`](../native/cuda/csrc/grad_fixed.cuh)), so the summation order does
+not change the result. A run takes about a minute and a T4 costs about 1.2 Colab compute units
+an hour. With a local NVIDIA GPU, PyTorch and nvcc,
 run `python conformance/run_cuda.py conformance/out/packs conformance/out/results` instead.
 CUDA is not on CI: GitHub's hosted runners have no NVIDIA GPU.
 
@@ -152,7 +155,9 @@ A tagged result directory (`<backend>-<variant>-<tag>`, e.g. a repeat run) gets 
 
 **Trajectories.** On lavapipe every run is reproducible, and the differences come only from
 the variant and the CPU. On a real GPU float atomics change the summation order from run to
-run, so results spread further; those devices get the `hardware` limits.
+run, so results spread further; those devices get the `hardware` limits. Native CUDA has no
+float atomics (it scatters in fixed point), so its runs are bit-reproducible, but its compiler
+rounds differently from lavapipe's and it keeps the `hardware` limits.
 
 | Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 | Tesla T4 (CUDA) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -179,9 +184,9 @@ frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are 
 
 ### Why later frames are compared loosely
 
-Per-vertex positions cannot be compared tightly beyond the first frame. The solver
-accumulates gradients with float atomics, so thread scheduling changes the rounding
-order, and the simulation amplifies that quickly. Running **the same backend twice**
+Per-vertex positions cannot be compared tightly beyond the first frame. The WebGPU,
+Vulkan and Metal solvers accumulate gradients with float atomics, so thread scheduling
+changes the rounding order, and the simulation amplifies that quickly. Running **the same backend twice**
 on multi-threaded lavapipe gives positions that agree to `0.0002` mm after frame 1 but
 differ by up to `24` mm (`cloth_hang`) and `116` mm (`cloth_sphere`) by frame 30.
 The physical behaviour is the same (centroid within `20` mm, mean strain within `0.02`),

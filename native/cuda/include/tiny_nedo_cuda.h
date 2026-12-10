@@ -71,6 +71,7 @@ struct TinyNedoCudaBuffers {
     float* d_candidate = nullptr;       // [N*4]
     float* d_pred_disp = nullptr;       // [N*4]
     float* d_grad = nullptr;            // [N*4]
+    unsigned long long* d_grad_acc = nullptr;  // [N*4] fixed-point scatter accumulator (csrc/grad_fixed.cuh)
     float* d_raw_grad = nullptr;        // [N*4]
     float* d_last_grad = nullptr;       // [N*4]
     float* d_last_update = nullptr;     // [N*4]

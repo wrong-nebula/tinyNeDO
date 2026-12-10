@@ -5,10 +5,11 @@
 #   conformance/run_cuda_colab.sh [--gpu T4] [--runs N] [--keep]
 #
 # Packs the scenes and uploads them, native/cuda, the runner and the FP16 v3 weights to a new
-# Colab GPU session. There it builds the extension and runs conformance/run_cuda.py (N times:
-# GPU float atomics change the summation order from run to run). It downloads the results into
-# conformance/out/results/cuda-*, stops the session (it spends compute units; --keep leaves it
-# running) and compares them against the goldens.
+# Colab GPU session. There it builds the extension and runs conformance/run_cuda.py N times. It
+# downloads the results into conformance/out/results/cuda-*, stops the session (it spends compute
+# units; --keep leaves it running) and compares them against the goldens. The gradient scatter
+# is order-independent (native/cuda/csrc/grad_fixed.cuh), so with N >= 2 every later run must
+# also be bit-identical to the first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,3 +49,26 @@ rm -rf conformance/out/results/cuda-*
 mkdir -p conformance/out/results
 tar xzf "$WORK/cuda_results.tgz" -C conformance/out/results
 node conformance/compare.mjs --require cuda-scalar,cuda-wmma
+
+# Each later run against the first, with compare.mjs's determinism check (--rerun) over just the
+# CUDA results. Only its determinism rows count here: the comparison above covered the rest.
+det=0
+for r in $(seq 2 "$RUNS"); do
+  rm -rf "$WORK/first" "$WORK/again" "$WORK/determinism.json"
+  mkdir -p "$WORK/first" "$WORK/again"
+  for v in cuda-scalar cuda-wmma; do
+    cp -R "conformance/out/results/$v" "$WORK/first/$v"
+    cp -R "conformance/out/results/$v-run$r" "$WORK/again/$v"
+  done
+  node conformance/compare.mjs --results "$WORK/first" --rerun "$WORK/again" \
+    --report "$WORK/determinism.json" > /dev/null || true
+  node -e '
+    const rows = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).rows
+      .filter((x) => x.check.startsWith("determinism"));
+    const bad = rows.filter((x) => !x.ok);
+    for (const x of bad) console.error(`  ${x.variant} ${x.scene}: ${x.check}, ${x.value} ${x.unit}`);
+    console.log(`run ${process.argv[2]} against run 1: ${rows.length - bad.length} of ${rows.length} bit-identical`);
+    process.exit(rows.length > 0 && bad.length === 0 ? 0 : 1);
+  ' "$WORK/determinism.json" "$r" || det=1
+done
+[ "$det" = 0 ] || { echo "a later run differs from the first" >&2; exit 1; }

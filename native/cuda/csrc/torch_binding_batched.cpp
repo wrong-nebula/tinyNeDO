@@ -62,6 +62,7 @@ struct BatchedBuffers {
 
     const float* actions;
     float* rewards;
+    unsigned long long* grad_acc;  // last; keep in step with tiny_nedo_batched_cuda.cu
 };
 
 extern "C" void tinynedo_batched_reset(const BatchedSimDesc&, const BatchedBuffers&, const uint8_t*, cudaStream_t);
@@ -135,6 +136,7 @@ public:
         grip_ = torch::zeros({B, 2, 4}, fopt);
         actions_ = torch::zeros({B, 6}, fopt);
         rewards_ = torch::zeros({B}, fopt);
+        grad_acc_ = torch::zeros({B, N, 4}, fopt.dtype(torch::kInt64));
 
         reduce_stats_ = torch::zeros({B, rp, 4}, fopt);
         h0_ = torch::zeros({B, N, 32}, fopt);
@@ -206,6 +208,7 @@ public:
         buf_.super_out = super_out_.data_ptr<float>();
         buf_.actions = actions_.data_ptr<float>();
         buf_.rewards = rewards_.data_ptr<float>();
+        buf_.grad_acc = reinterpret_cast<unsigned long long*>(grad_acc_.data_ptr<int64_t>());
 
         auto all_mask = torch::ones({B}, torch::TensorOptions().dtype(torch::kUInt8).device(dev));
         reset_mask(all_mask);
@@ -246,7 +249,7 @@ private:
     torch::Tensor w_, rest_pos_, rest_pinned_, faces_, face_dm_, face_area_, hinges_, hinge_w_;
     torch::Tensor csr_row_, csr_nbr_, cid_, cinv_, crow_, cnbr_, sid_, sinv_, srow_, snbr_;
     torch::Tensor pos_, vel_, inertial_, candidate_, pred_disp_, grad_, raw_grad_, last_grad_, last_update_;
-    torch::Tensor log_scale_, update_out_, grip_, actions_, rewards_;
+    torch::Tensor log_scale_, update_out_, grip_, actions_, rewards_, grad_acc_;
     torch::Tensor reduce_stats_, h0_, v_, dir_, pool_acc_, coarse_acc_, coarse_h_, coarse_out_, super_acc_, super_h_, super_out_;
     BatchedSimDesc desc_{};
     BatchedBuffers buf_{};

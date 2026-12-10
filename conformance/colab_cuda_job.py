@@ -1,8 +1,8 @@
 """The part of run_cuda_colab.sh that runs on the Colab VM (through `colab exec -f`).
 
 Unpacks /content/bundle.tgz, runs conformance/run_cuda.py RUNS times (the first run untagged,
-then run2, run3, ...: repeated runs measure the run-to-run spread of GPU float atomics) and
-packs the results into /content/cuda_results.tgz.
+then run2, run3, ...: run_cuda_colab.sh checks that every later run is bit-identical to the
+first) and packs the results into /content/cuda_results.tgz.
 """
 import os
 import shutil

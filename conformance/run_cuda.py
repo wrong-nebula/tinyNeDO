@@ -40,7 +40,7 @@ def build_extension():
     # One build directory per source content: ninja rebuilds by modification time, so a source
     # restored with an older timestamp (from git or a tar file) would otherwise link a stale object.
     digest = hashlib.sha256()
-    for f in sources + [CUDA_DIR / "include/tiny_nedo_cuda.h"]:
+    for f in sources + [CUDA_DIR / "include/tiny_nedo_cuda.h", CUDA_DIR / "csrc/grad_fixed.cuh"]:
         digest.update(f.read_bytes())
     name = f"tinynedo_cuda_conformance_{digest.hexdigest()[:16]}"
     build_dir = Path(os.environ.get("TORCH_EXTENSIONS_DIR", Path.home() / ".cache/torch_extensions")) / name

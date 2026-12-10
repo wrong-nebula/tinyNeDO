@@ -192,6 +192,7 @@ private:
         candidate_ = pos_.clone();
         pred_disp_ = torch::zeros({N, 4}, fopt);
         grad_ = torch::zeros({N, 4}, fopt);
+        grad_acc_ = torch::zeros({N, 4}, fopt.dtype(torch::kInt64));
         raw_grad_ = torch::zeros({N, 4}, fopt);
         last_grad_ = torch::zeros({N, 4}, fopt);
         last_update_ = torch::zeros({N, 4}, fopt);
@@ -250,6 +251,7 @@ private:
         buf_.d_candidate = candidate_.data_ptr<float>();
         buf_.d_pred_disp = pred_disp_.data_ptr<float>();
         buf_.d_grad = grad_.data_ptr<float>();
+        buf_.d_grad_acc = reinterpret_cast<unsigned long long*>(grad_acc_.data_ptr<int64_t>());
         buf_.d_raw_grad = raw_grad_.data_ptr<float>();
         buf_.d_last_grad = last_grad_.data_ptr<float>();
         buf_.d_last_update = last_update_.data_ptr<float>();
@@ -270,7 +272,7 @@ private:
     torch::Tensor w_, pos_, faces_, face_dm_, face_area_, hinges_, hinge_w_;
     torch::Tensor csr_row_, csr_nbr_, cid_, cinv_, crow_, cnbr_;
     torch::Tensor tets_, tet_dm_, tet_mat_, sid_, sinv_, srow_, snbr_;
-    torch::Tensor vel_, inertial_, candidate_, pred_disp_, grad_, raw_grad_, last_grad_, last_update_;
+    torch::Tensor vel_, inertial_, candidate_, pred_disp_, grad_, grad_acc_, raw_grad_, last_grad_, last_update_;
     torch::Tensor log_scale_, update_out_, pin_targets_;
     torch::Tensor reduce_stats_, h0_, v_, dir_, pool_acc_, coarse_acc_, coarse_h_, coarse_out_;
     torch::Tensor super_acc_, super_h_, super_out_;
