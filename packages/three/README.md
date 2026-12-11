@@ -51,6 +51,43 @@ cloth.setCapsules(capsules);
 cloth.step(renderer, 1 / 60, THREE);
 ```
 
+## Custom GPU contacts
+
+Use the optional `contactPasses` step option on the low-level solver to encode
+additional contact constraints without CPU readback or a second simulation loop:
+
+```js
+cloth.step(renderer, 1 / 60, THREE, {
+  contactPasses: [{
+    gradient(pass) {
+      pass.setPipeline(gradientPipeline);
+      pass.setBindGroup(0, gradientBindings);
+      pass.dispatchWorkgroups(Math.ceil(cloth.solver.numVerts / 64));
+    },
+    project(pass) {
+      pass.setPipeline(projectionPipeline);
+      pass.setBindGroup(0, projectionBindings);
+      pass.dispatchWorkgroups(Math.ceil(cloth.solver.numVerts / 64));
+    },
+  }],
+});
+```
+
+The gradient stage scatters fixed-point values into `solver.gradAccBuf` (eight u32 words per vertex) before gradResolve and neural reduction. Projection updates `solver.candidateBuf` after prediction and each
+iteration's accepted update; pinned vertices must be left unchanged.
+Callbacks run in the active compute pass and must not end it. Omit
+`contactPasses` to retain the default dispatch sequence.
+
+The package exports `EMBEDDED_SHADERS.voxelBake` and
+`EMBEDDED_SHADERS.voxelContact` for building custom mesh SDF colliders.
+The bake shader writes a local-space rgba16float texture; its optional
+`z_offset` uniform enables slice dispatches (zero retains full-volume baking).
+The contact shader samples with a world-to-local matrix and transforms normals
+back to world space, so translated and rotated colliders do not need rebaking. Distance and projection are exact for rigid/uniform-scale transforms and approximate for non-uniform scale.
+The caller owns textures, uniform buffers, bindings and dispatch pipelines.
+This is a low-level integration API, not an automatic mesh collider in
+`TinyNedoPhysics.addCollider`.
+
 ## Build & Publish to npm
 
 ```bash

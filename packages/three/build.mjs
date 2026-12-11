@@ -35,6 +35,8 @@ if (weightsF16.byteLength !== 13384 * 2) {
 
 const shaders = {
   physics: readShader("physics_grad.wgsl"),
+  voxelBake: readShader("mesh_to_sdf.wgsl"),
+  voxelContact: readShader("voxel_sdf_transformed.wgsl"),
   tet: readShader("tet_grad.wgsl"),
   dat: readShader("planar_dat.wgsl"),
   normals: readShader("normals.wgsl"),
@@ -145,7 +147,7 @@ const dropTypeImports = (code) =>
     .replace(/^import\s+type\s+[\s\S]*?from\s+["'][^"']+["'];?[ \t]*\n/gm, "")
     .replace(/^export\s+(?:type\s+)?\{[^}]*\}\s+from\s+["'][^"']+["'];?[ \t]*\n/gm, "");
 const dropHeaderComment = (code) => code.replace(/^\/\*\*[\s\S]*?\*\/\n/, "");
-const dtsSource = (file) => dropHeaderComment(dropTypeImports(fs.readFileSync(file, "utf8"))).trim();
+const dtsSource = (file) => dropHeaderComment(dropTypeImports(fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n"))).trim();
 const pkgVersion = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8")).version;
 
 const typesBundle = `/**
