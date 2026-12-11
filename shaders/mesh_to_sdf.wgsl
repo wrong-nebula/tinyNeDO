@@ -11,7 +11,7 @@ struct BakeParams {
     voxel_sz: vec4<f32>,   // xyz = (bmax - bmin) / res, w = pad
     res: u32,
     num_tris: u32,
-    _p0: u32,
+    z_offset: u32,  // zero for a full-volume dispatch
     _p1: u32,
 };
 
@@ -76,7 +76,8 @@ fn tri_solid_angle(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> f3
 }
 
 @compute @workgroup_size(4, 4, 4)
-fn bake_mesh_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bake_mesh_sdf(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let gid = invocation + vec3<u32>(0u, 0u, bp.z_offset);
     if (gid.x >= bp.res || gid.y >= bp.res || gid.z >= bp.res) { return; }
 
     let p = bp.bmin.xyz + (vec3<f32>(gid) + vec3<f32>(0.5)) * bp.voxel_sz.xyz;

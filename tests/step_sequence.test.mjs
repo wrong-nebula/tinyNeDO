@@ -234,3 +234,62 @@ test("broadphase sizes follow the mesh, and bind provides the broadphase stages 
   const q = big.stages.bpQuery[1];
   assert.deepEqual(q.map((bg) => bg.bindings), [[0, 1, 7], [3], [0, 1, 2, 3, 7]]);
 });
+
+test("encodeStep exposes contact gradients and projections without changing the default sequence", () => {
+  const out = [];
+  let current;
+  const pass = {
+    setPipeline: p => { current = p.stage; },
+    setBindGroup() {},
+    dispatchWorkgroups: () => out.push(current),
+    dispatchWorkgroupsIndirect: () => out.push(current),
+    end: () => out.push("end"),
+  };
+  const solver = {
+    device: { queue: { writeBuffer() {} } },
+    packStepUniforms: () => ({ sim: new ArrayBuffer(256), dat: new ArrayBuffer(128) }),
+    stepStages: allStages, eeEnabled: () => true,
+    numVerts: PLAN.verts, numFaces: PLAN.faces, numHinges: PLAN.hinges, numEdges: PLAN.edges,
+    numTets: PLAN.tets, numClusters: PLAN.clusters, numSupers: PLAN.supers, isV3: true,
+    indirectBuf: PLAN.indirect, bpVersion: 1,
+    broadphase: { version: 1, tableSize: PLAN.buckets, rebuildArgs: PLAN.rebuildArgs, ensureEE() {} },
+  };
+  const encode = contactPasses => {
+    out.length = 0;
+    TinyNedoWebGPUSolver.prototype.encodeStep.call(solver, { beginComputePass: () => pass },
+      { substeps: 1, iterations: 2, contactPasses });
+    return [...out];
+  };
+  const dispatch = name => p => { p.setPipeline({ stage: name }); p.dispatchWorkgroups(1); };
+  const ordinary = encode(undefined);
+  assert.deepEqual(encode([]), ordinary);
+  const custom = encode([
+    { gradient: dispatch("gradient1"), project: dispatch("project1") },
+    { gradient: dispatch("gradient2"), project: dispatch("project2") },
+  ]);
+  assert.deepEqual(custom.filter(name => !/^(gradient|project)/.test(name)), ordinary);
+  for (const name of ["gradient1", "gradient2"]) assert.equal(custom.filter(n => n === name).length, 2);
+  for (const name of ["project1", "project2"]) assert.equal(custom.filter(n => n === name).length, 3);
+  for (const [stage, first, second] of [["afterPredict", "project1", "project2"], ["afterContact", "gradient1", "gradient2"], ["afterApply", "project1", "project2"]]) {
+    const predecessor = { afterPredict: "datApplyPred", afterContact: "eeContactGrad", afterApply: "datApply" }[stage];
+    const index = custom.indexOf(predecessor);
+    assert.deepEqual(custom.slice(index + 1, index + 3), [first, second]);
+    if (stage === "afterContact") assert.equal(custom[index + 3], "gradResolve");
+  }
+});
+
+
+test("transformed voxel contacts use the same deterministic accumulator as static contacts", () => {
+  const original = readFileSync(join(repo, "shaders/voxel_sdf.wgsl"), "utf8");
+  const transformed = readFileSync(join(repo, "shaders/voxel_sdf_transformed.wgsl"), "utf8");
+  const scatter = source => {
+    const normalized = source.replaceAll("\r", "");
+    const start = normalized.indexOf("const GRAD_FIX_LIMIT_v:");
+    assert.ok(start >= 0);
+    return normalized.slice(start, normalized.indexOf("\n}", start) + 2);
+  };
+  assert.equal(scatter(transformed), scatter(original));
+  assert.match(transformed, /var<storage, read_write> grad_acc: array<atomic<u32>>/);
+  assert.match(transformed, /let base = i \* 8u;/);
+  assert.doesNotMatch(transformed, /atomicCompareExchangeWeak/);
+});

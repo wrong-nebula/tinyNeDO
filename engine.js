@@ -523,7 +523,11 @@ export class TinyNedoWebGPUSolver {
       substeps: opts.substeps ?? 2, iterations: opts.iterations ?? 8,
       broadphaseEvery: 4, buckets: this.broadphase.tableSize, enableEE: this.eeEnabled(opts),
       indirect: this.indirectBuf, rebuildArgs: this.broadphase.rebuildArgs,
-    });
+    }, opts.contactPasses?.length ? {
+      afterPredict: () => { for (const contact of opts.contactPasses) contact.project(pass); },
+      afterContact: () => { for (const contact of opts.contactPasses) contact.gradient(pass); },
+      afterApply: () => { for (const contact of opts.contactPasses) contact.project(pass); },
+    } : undefined);
     pass.end();
   }
 

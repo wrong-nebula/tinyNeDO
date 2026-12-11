@@ -32,6 +32,15 @@ export async function engineApi(): Promise<void> {
     capsules: [{ a: [0, 0, 0], b: [0, 1, 0], radius: 0.1 }],
   };
   a.encodeStep(encoder, opts);
+  const contact: pkg.TinyNedoContactPass = {
+    gradient: pass => pass.dispatchWorkgroups(1),
+    project: pass => pass.dispatchWorkgroups(1),
+  };
+  a.encodeStep(encoder, { contactPasses: [contact] });
+  const accumulator: GPUBuffer = a.gradAccBuf;
+  void accumulator;
+  // @ts-expect-error a contact pass requires both callbacks
+  a.encodeStep(encoder, { contactPasses: [{ gradient() {} }] });
   const { sim, dat }: { sim: ArrayBuffer; dat: ArrayBuffer } = b.packStepUniforms(opts);
   const ee: boolean = c.eeEnabled({ enableEE: false });
   const faces: GPUBuffer = a.facesBuf;
