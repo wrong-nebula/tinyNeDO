@@ -84,7 +84,19 @@ export interface TinyNedoMeshData {
   avgEdge?: number;               // Mean edge length (cloth builders); not read by the solver
 }
 
+/**
+ * Extra contacts encoded into the solver's active compute pass.
+ * Callbacks must bind their own pipeline and groups without ending the pass.
+ */
+export interface TinyNedoContactPass {
+  /** Scatter fixed-point contact gradients into gradAccBuf before gradResolve. */
+  gradient(pass: GPUComputePassEncoder): void;
+  /** Project candidateBuf after prediction and after each accepted update. */
+  project(pass: GPUComputePassEncoder): void;
+}
+
 export interface TinyNedoStepOptions {
+  contactPasses?: readonly TinyNedoContactPass[];
   substeps?: number;
   iterations?: number;
   dt?: number;
