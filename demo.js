@@ -153,7 +153,7 @@ const LAYER_PALETTE = [
   [0.88, 0.84, 0.74], // Warm linen ivory
 ];
 
-function buildScene(preset, customData = null) {
+export function buildScene(preset, customData = null) {
   const posArr = [];      // [N * 4]: x, y, z, mass
   const restArr = [];     // [N * 4]: rx, ry, rz, layer_id
   const pinArr = [];      // [N]
@@ -803,13 +803,17 @@ function buildScene(preset, customData = null) {
     fineDrawIds[fi * 3 + 2] = fineFaces[fi * 4 + 2];
   }
 
+  // Copy the collected values, keeping the minimum-length padding for the empty case.
+  // (Passing only a length to a typed-array constructor would return zeros.)
+  const padded = (T, src) => { const a = new T(Math.max(src.length, 4)); a.set(src); return a; };
+
   return {
     preset, N, F, H: hingeWArr.length, E: edgesArr.length / 2, T, C, S2,
     positions, restPos, restExclR2, pinned, meta, faces, faceDmInv, faceArea,
     tets, tetDmInv, tetMat,
-    hinges: new Uint32Array(Math.max(hingesArr.length, 4)),
-    hingeWeight: new Float32Array(Math.max(hingeWArr.length, 4)),
-    edges: new Uint32Array(Math.max(edgesArr.length, 4)),
+    hinges: padded(Uint32Array, hingesArr),
+    hingeWeight: padded(Float32Array, hingeWArr),
+    edges: padded(Uint32Array, edgesArr),
     csrRowPtr, csrNeighbors, clusterId, clusterInvSize, coarseRowPtr, coarseNeighbors,
     superId: superG.clusterId, superInvSize: superG.clusterInvSize,
     superRowPtr: superG.coarseRowPtr, superNeighbors: superG.coarseNeighbors,
@@ -2762,8 +2766,11 @@ async function boot() {
   requestAnimationFrame(tick);
 }
 
-boot().catch((err) => {
-  const box = document.getElementById("error-banner");
-  if (box) { box.textContent = String(err); box.style.display = "block"; }
-  console.error(err);
-});
+// Only boot in the browser, so buildScene() can be imported by CPU tests under Node.
+if (typeof document !== "undefined") {
+  boot().catch((err) => {
+    const box = document.getElementById("error-banner");
+    if (box) { box.textContent = String(err); box.style.display = "block"; }
+    console.error(err);
+  });
+}
