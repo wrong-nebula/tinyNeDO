@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('all', 'test', 'demo', 'run', 'clean')]
+    [ValidateSet('all', 'test', 'conformance', 'demo', 'run', 'clean')]
     [string[]]$Target = @('all'),
     [ValidateSet('Debug', 'Release', 'RelWithDebInfo')]
     [string]$Configuration = 'Release',
@@ -74,6 +74,7 @@ try {
         $buildArgs = @('--build', $buildDir, '--config', $Configuration, '--parallel', "$Jobs")
         switch ($action) {
             'test' { $buildArgs += @('--target', 'test_parity_vulkan') }
+            'conformance' { $buildArgs += @('--target', 'conformance_vulkan') }
             'demo' { $buildArgs += @('--target', 'demo_vulkan') }
             'run'  { $buildArgs += @('--target', 'bench_vulkan') }
         }
@@ -84,6 +85,20 @@ try {
         switch ($action) {
             'test' {
                 Invoke-Checked $ctest @('--test-dir', $buildDir, '-C', $Configuration, '--output-on-failure', '--no-tests=error')
+            }
+            'conformance' {
+                $node = Get-Command node -ErrorAction SilentlyContinue
+                if (-not $node) {
+                    throw 'Node.js is required for conformance scene packing and comparison. Install Node.js 20+ and add it to PATH.'
+                }
+                $suite = Join-Path $PSScriptRoot '..\..\conformance'
+                $packs = Join-Path $suite 'out\packs'
+                $results = Join-Path $buildDir 'conformance\results'
+                Invoke-Checked $node.Source @((Join-Path $suite 'pack_scenes.mjs'))
+                Invoke-Checked (Join-Path $binDir 'conformance_vulkan.exe') @($packs, $results, $weights, $spv)
+                Invoke-Checked $node.Source @((Join-Path $suite 'compare.mjs'), '--packs', $packs,
+                    '--results', $results, '--report', (Join-Path $buildDir 'conformance\report.json'),
+                    '--require', 'vulkan-glsl450,vulkan-scalar_f16')
             }
             'demo' {
                 $demoArgs = @('--weights', $weights, '--spv', $spv)

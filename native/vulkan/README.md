@@ -37,15 +37,22 @@ if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .
 
 The script discovers Visual Studio using `vswhere`, uses its bundled CMake when CMake is not on `PATH`, and builds x64 Release binaries. CMake uses an installed GLFW CMake package if available; otherwise it downloads and builds pinned GLFW 3.4 sources on the first configuration (internet access required). Dear ImGui and Vulkan headers come from the checked-in submodule revisions. For a clone made without `--recursive`, run `git submodule update --init --recursive` first.
 
-All commands resolve paths relative to the script, so they also work when invoked from another directory. Available actions are `all` (default), `test`, `demo`, `run` (benchmark), and `clean` (remove compiled outputs, retain the configuration/dependency cache). Failed builds or tests stop the script and return a nonzero exit code.
+All commands resolve paths relative to the script, so they also work when invoked from another directory. Available actions are `all` (default), `test`, `conformance`, `demo`, `run` (benchmark), and `clean` (remove compiled outputs, retain the configuration/dependency cache). Failed builds or tests stop the script and return a nonzero exit code.
 
 ```powershell
 .\build.ps1 all -Configuration Debug -Jobs 2
 .\build.ps1 demo -SmokeFrames 12       # Bounded graphical smoke test
 .\build.ps1 run                       # Standalone benchmark
+.\build.ps1 conformance               # Cross-backend goldens; also needs Node.js 20+
 ```
 
 Build artifacts live in `build\windows`, with executables in `build\windows\bin\Release` and SPIR-V in `build\windows\shaders`. `test` runs the GPU parity suite, including matrix tile tails and Auto selection, through CTest. The script supplies absolute weights/shader paths when launching applications. You can also open `build\windows\tinynedo_vulkan.sln` in Visual Studio; application debug arguments are preconfigured.
+
+`conformance` packs six fixed scenes, runs every supported Vulkan backend, and compares
+kernel outputs and physical trajectories against the upstream goldens. It needs no npm
+dependencies or WebGPU addon. Results and the JSON report are under
+`build\windows\conformance`. Real GPU trajectories use the suite's hardware tolerances,
+not software-rasterizer bit-exact determinism checks.
 
 CMake also embeds the configured absolute weights and shader paths as executable defaults, so you can launch the binaries directly from any working directory, without the helper. For example, from the repository root:
 

@@ -90,11 +90,10 @@ fn approx_erf(x: f32) -> f32 {
 }
 fn gelu(x: f32) -> f32 { return 0.5 * x * (1.0 + approx_erf(x * 0.7071067811865476)); }
 
-// STAGE 1: nedo_reduce — Hardware subgroupMax / subgroupAdd (2 barriers total!)
-// Supports any subgroup_size >= 4 (up to 16 subgroups per 64-thread workgroup)
-var<workgroup> wg_sg_peak: array<f32, 16>;
-var<workgroup> wg_sg_free: array<f32, 16>;
-var<workgroup> wg_sg_sq: array<f32, 16>;
+// STAGE 1: nedo_reduce — Hardware subgroupMax / subgroupAdd
+var<workgroup> wg_sg_peak: array<f32, 64>;
+var<workgroup> wg_sg_free: array<f32, 64>;
+var<workgroup> wg_sg_sq: array<f32, 64>;
 var<workgroup> wg_block_peak: f32;
 
 @compute @workgroup_size(64)
@@ -102,13 +101,10 @@ fn nedo_reduce(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lane: u32,
-    @builtin(subgroup_size) sg_size: u32,
 ) {
     let i = gid.x;
     let tid = lid.x;
-    let sg_id = tid / sg_size;
-    let num_sg = (WG_SIZE + sg_size - 1u) / sg_size;
+    let leader = tid == subgroupBroadcastFirst(tid);
 
     if (wid.x == 0u && tid < W) {
         atomicStore(&pool_acc[tid], 0);
@@ -133,15 +129,14 @@ fn nedo_reduce(
     let ag = abs(g);
     let sg_p = subgroupMax(max(ag.x, max(ag.y, ag.z)));
     let sg_f = subgroupAdd(is_free);
-    if (sg_lane == 0u) {
-        wg_sg_peak[sg_id] = sg_p;
-        wg_sg_free[sg_id] = sg_f;
-    }
+    // Local invocation IDs need not be contiguous within a subgroup.
+    wg_sg_peak[tid] = select(0.0, sg_p, leader);
+    wg_sg_free[tid] = select(0.0, sg_f, leader);
     workgroupBarrier();
 
     if (tid == 0u) {
         var bp = 0.0;
-        for (var s: u32 = 0u; s < num_sg; s++) { bp = max(bp, wg_sg_peak[s]); }
+        for (var s: u32 = 0u; s < WG_SIZE; s++) { bp = max(bp, wg_sg_peak[s]); }
         wg_block_peak = bp;
     }
     workgroupBarrier();
@@ -150,15 +145,13 @@ fn nedo_reduce(
     let inv_p = select(1.0, 1.0 / block_peak, block_peak > 0.0);
     let gs = g * inv_p;
     let sg_sq = subgroupAdd(dot(gs, gs));
-    if (sg_lane == 0u) {
-        wg_sg_sq[sg_id] = sg_sq;
-    }
+    wg_sg_sq[tid] = select(0.0, sg_sq, leader);
     workgroupBarrier();
 
     if (tid == 0u) {
         var tot_sq = 0.0;
         var tot_free = 0.0;
-        for (var s: u32 = 0u; s < num_sg; s++) {
+        for (var s: u32 = 0u; s < WG_SIZE; s++) {
             tot_sq += wg_sg_sq[s];
             tot_free += wg_sg_free[s];
         }

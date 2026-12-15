@@ -6,7 +6,7 @@
   "scripts": {
     "pack": "node pack_scenes.mjs",
     "webgpu": "node run_webgpu.mjs",
-    "check": "python3 compare.py"
+    "check": "node compare.mjs"
   },
   "devDependencies": {
     "webgpu": "0.6.2"
