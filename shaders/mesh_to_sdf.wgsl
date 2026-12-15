@@ -12,7 +12,7 @@ struct BakeParams {
     res: u32,
     num_tris: u32,
     _p0: u32,
-    _p1: u32,
+    batch_flags: u32, // bit 0: resume, bit 1: more triangles follow
 };
 
 @group(0) @binding(0) var<uniform> bp: BakeParams;
@@ -75,15 +75,21 @@ fn tri_solid_angle(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> f3
     return 2.0 * atan2(num, den);
 }
 
-@compute @workgroup_size(4, 4, 4)
-fn bake_mesh_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= bp.res || gid.y >= bp.res || gid.z >= bp.res) { return; }
+struct BakeState {
+    best_q: vec3<f32>, best_d2: f32,
+    best_fn: vec3<f32>, solid_sum: f32,
+};
+@group(0) @binding(3) var<storage, read_write> partial: array<BakeState>;
 
-    let p = bp.bmin.xyz + (vec3<f32>(gid) + vec3<f32>(0.5)) * bp.voxel_sz.xyz;
-    var best_d2: f32 = 1.0e20;
-    var best_q = vec3<f32>(0.0);
-    var best_fn = vec3<f32>(0.0, 1.0, 0.0);
-    var solid_sum: f32 = 0.0;
+fn empty_state() -> BakeState {
+    return BakeState(vec3<f32>(0.0), 1.0e20, vec3<f32>(0.0, 1.0, 0.0), 0.0);
+}
+
+fn accumulate(p: vec3<f32>, previous: BakeState) -> BakeState {
+    var best_d2 = previous.best_d2;
+    var best_q = previous.best_q;
+    var best_fn = previous.best_fn;
+    var solid_sum = previous.solid_sum;
 
     for (var ti: u32 = 0u; ti < bp.num_tris; ti++) {
         let base = ti * 3u;
@@ -103,16 +109,41 @@ fn bake_mesh_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
         solid_sum += tri_solid_angle(p, a, b, c);
     }
 
+    return BakeState(best_q, best_d2, best_fn, solid_sum);
+}
+
+fn store_sdf(gid: vec3<u32>, p: vec3<f32>, state: BakeState) {
     // Generalized winding number w = solid_sum / (4*pi); |w| > 0.5 => strictly inside!
-    let winding = abs(solid_sum) * (1.0 / 12.566370614);
+    let winding = abs(state.solid_sum) * (1.0 / 12.566370614);
     let inside = winding > 0.5;
-    let dist = sqrt(max(best_d2, 0.0));
+    let dist = sqrt(max(state.best_d2, 0.0));
     let signed_d = select(dist, -dist, inside);
 
-    var n = best_fn;
+    var n = state.best_fn;
     if (dist > 1.0e-5) {
-        let dir = (p - best_q) / dist;
+        let dir = (p - state.best_q) / dist;
         n = select(dir, -dir, inside);
     }
     textureStore(sdf_out, vec3<i32>(gid), vec4<f32>(n, signed_d));
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn bake_mesh_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= bp.res || gid.y >= bp.res || gid.z >= bp.res) { return; }
+
+    let p = bp.bmin.xyz + (vec3<f32>(gid) + vec3<f32>(0.5)) * bp.voxel_sz.xyz;
+    store_sdf(gid, p, accumulate(p, empty_state()));
+}
+
+// Each invocation owns one voxel. Only the final batch writes the live texture.
+@compute @workgroup_size(4, 4, 4)
+fn bake_mesh_sdf_batch(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (any(gid >= vec3<u32>(bp.res))) { return; }
+    let i = gid.x + bp.res * (gid.y + bp.res * gid.z);
+    let p = bp.bmin.xyz + (vec3<f32>(gid) + vec3<f32>(0.5)) * bp.voxel_sz.xyz;
+    var state = empty_state();
+    if ((bp.batch_flags & 1u) != 0u) { state = partial[i]; }
+    state = accumulate(p, state);
+    if ((bp.batch_flags & 2u) != 0u) { partial[i] = state; }
+    else { store_sdf(gid, p, state); }
 }

@@ -956,6 +956,7 @@ class TinyNedoDemo {
     this.pVoxelSdfGrad = cp(mVoxel, "voxel_sdf_grad");
     this.pVoxelSdfProject = cp(mVoxel, "voxel_sdf_project");
     this.pBakeSdf = cp(mBake, "bake_mesh_sdf");
+    this.pBakeSdfBatch = cp(mBake, "bake_mesh_sdf_batch");
     this.pTearPlastic = cp(mTear, "cloth_plastic_and_tear");
     this.pTearHinges = cp(mTear, "cloth_tear_hinges");
     this.pRodGrad = cp(mRod, "rod_stretch_bend_grad");
@@ -1196,6 +1197,7 @@ class TinyNedoDemo {
   }
 
   loadScene(preset, customData = null) {
+    this.pendingBake = null;
     if ((preset === "smoke2d" || preset === "smoke3d") && this.smoke) {
       this.smokeActive = true;
       this.state.preset = preset;
@@ -1558,37 +1560,60 @@ class TinyNedoDemo {
   }
 
   /**
-   * GPU Mesh-to-3D-Voxel-SDF Baker (<5 ms on WebGPU!) for any dropped .glb / .obj obstacle.
+   * Keep the per-dispatch workload bounded without opening holes in closed meshes.
    */
-  bakeCustomObstacle(rawPositions, rawIndices) {
+  async bakeCustomObstacle(rawPositions, rawIndices) {
+    const token = this.pendingBake = {};
     const { positions, bmin, bmax } = normalizeMesh(rawPositions, 0.62, 0.06);
-    const { renderVerts, renderVertCount, bakeTris, numBakeTris } = packObstacleMeshBuffers(positions, rawIndices, 1536);
+    const { renderVerts, renderVertCount, bakeTris, numBakeTris } = packObstacleMeshBuffers(positions, rawIndices);
+    if (!numBakeTris) throw new Error("Obstacle mesh contains no triangles");
     const res = 64;
+    const batchSize = 1536;
+    const batched = numBakeTris > batchSize;
+    const pipeline = batched ? this.pBakeSdfBatch : this.pBakeSdf;
     const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    const triBuf = this._mkBuf(bakeTris, S);
+    const triBuf = this._mkBuf(Math.min(batchSize, numBakeTris) * 48, S);
+    const scratch = batched ? this._mkBuf(res ** 3 * 32, GPUBufferUsage.STORAGE) : null;
 
     const bpArr = new ArrayBuffer(48);
     const bf = new Float32Array(bpArr), bu = new Uint32Array(bpArr);
     bf.set([bmin[0], bmin[1], bmin[2], 0], 0);
     bf.set([(bmax[0] - bmin[0]) / res, (bmax[1] - bmin[1]) / res, (bmax[2] - bmin[2]) / res, 0], 4);
-    bu[8] = res; bu[9] = numBakeTris; bu[10] = 0; bu[11] = 0;
-    this.device.queue.writeBuffer(this.bakeUniformBuf, 0, bpArr);
+    bu[8] = res;
 
     const bgBake = this.device.createBindGroup({
-      layout: this.pBakeSdf.getBindGroupLayout(0),
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.bakeUniformBuf } },
         { binding: 1, resource: { buffer: triBuf } },
         { binding: 2, resource: this.voxelSdfView },
+        ...(scratch ? [{ binding: 3, resource: { buffer: scratch } }] : []),
       ],
     });
-    const enc = this.device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(this.pBakeSdf);
-    pass.setBindGroup(0, bgBake);
-    pass.dispatchWorkgroups(res / 4, res / 4, res / 4);
-    pass.end();
-    this.device.queue.submit([enc.finish()]);
+    const queue = this.device.queue;
+    try {
+      for (let start = 0; start < numBakeTris; start += batchSize) {
+        const end = Math.min(start + batchSize, numBakeTris);
+        bu[9] = end - start;
+        bu[11] = (start > 0 ? 1 : 0) | (end < numBakeTris ? 2 : 0);
+        queue.writeBuffer(this.bakeUniformBuf, 0, bpArr);
+        queue.writeBuffer(triBuf, 0, bakeTris.subarray(start * 12, end * 12));
+        const enc = this.device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bgBake);
+        pass.dispatchWorkgroups(res / 4, res / 4, res / 4);
+        pass.end();
+        queue.submit([enc.finish()]);
+        if (end < numBakeTris) {
+          await queue.onSubmittedWorkDone();
+          if (this.pendingBake !== token) return;
+        }
+      }
+    } finally {
+      triBuf.destroy();
+      scratch?.destroy();
+    }
 
     this.activeSdfBounds = { bmin, bmax };
     this.sdfMeshVertBuf = this._mkBuf(renderVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
@@ -2621,7 +2646,7 @@ async function boot() {
     try {
       const { positions, indices } = await loadMeshFile(file);
       if (mode === "cloth") demo.loadCustomCloth(positions, indices);
-      else demo.bakeCustomObstacle(positions, indices);
+      else await demo.bakeCustomObstacle(positions, indices);
       updateMeshBadge();
     } catch (e) {
       showErr(String(e));

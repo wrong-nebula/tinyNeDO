@@ -3,7 +3,7 @@
  * =====================================================================
  * Parses user drag-and-drop .obj or .glb files cleanly in the browser:
  *   - As Cloth: auto-feeds into `buildClothFromIndexedMesh` (3-level V-cycle)
- *   - As 3D SDF Obstacle: normalizes scale + packs triangle soup for <5ms GPU
+ *   - As 3D SDF Obstacle: normalizes scale + packs triangle soup for GPU
  *     `mesh_to_sdf.wgsl` 64^3 rgba16float baking + smooth rendering!
  */
 
@@ -155,11 +155,11 @@ export function normalizeMesh(positions, targetSpan = 0.64, baseY = 0.08) {
 /**
  * Pack triangle soup for BOTH `mesh_to_sdf.wgsl` (3 vec4/tri) and `vs_sdf_mesh` ([x,y,z,nx,ny,nz]).
  */
-export function packObstacleMeshBuffers(positions, indices, maxBakeTris = 1536) {
+export function packObstacleMeshBuffers(positions, indices) {
   const F = Math.floor(indices.length / 3);
   const renderVerts = new Float32Array(F * 18); // 3 verts * 6 floats
-  const step = Math.max(1, Math.ceil(F / maxBakeTris));
-  const bakeTriList = [];
+  // Winding numbers require a closed surface. Batch the work, not the geometry.
+  const bakeTris = new Float32Array(F * 12);
 
   for (let fi = 0; fi < F; fi++) {
     const i0 = indices[fi * 3 + 0] * 3;
@@ -182,14 +182,15 @@ export function packObstacleMeshBuffers(positions, indices, maxBakeTris = 1536) 
     renderVerts[r + 12] = cx; renderVerts[r + 13] = cy; renderVerts[r + 14] = cz;
     renderVerts[r + 15] = nx; renderVerts[r + 16] = ny; renderVerts[r + 17] = nz;
 
-    if (fi % step === 0) {
-      bakeTriList.push(ax, ay, az, 0, bx, by, bz, 0, cx, cy, cz, 0);
-    }
+    const t = fi * 12;
+    bakeTris[t] = ax; bakeTris[t + 1] = ay; bakeTris[t + 2] = az;
+    bakeTris[t + 4] = bx; bakeTris[t + 5] = by; bakeTris[t + 6] = bz;
+    bakeTris[t + 8] = cx; bakeTris[t + 9] = cy; bakeTris[t + 10] = cz;
   }
   return {
     renderVerts,
     renderVertCount: F * 3,
-    bakeTris: new Float32Array(bakeTriList),
-    numBakeTris: bakeTriList.length / 12,
+    bakeTris,
+    numBakeTris: F,
   };
 }
