@@ -12,8 +12,8 @@ export function parseObj(text) {
   const indices = [];
   const lines = text.split(/\r?\n/);
   for (let li = 0; li < lines.length; li++) {
-    const line = lines[li].trim();
-    if (!line || line[0] === "#") continue;
+    const line = lines[li].split("#", 1)[0].trim();
+    if (!line) continue;
     const parts = line.split(/\s+/);
     if (parts[0] === "v" && parts.length >= 4) {
       verts.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
