@@ -90,22 +90,40 @@ export function parseGlb(buffer) {
 
   const allPos = [];
   const allIdx = [];
+  const TRIANGLES = 4, TRIANGLE_STRIP = 5, TRIANGLE_FAN = 6;
   let vBase = 0;
   for (const mesh of gltf.meshes) {
     for (const prim of mesh.primitives || []) {
       if (prim.attributes?.POSITION === undefined) continue;
+      const mode = prim.mode ?? TRIANGLES;
+      // Points and lines have no surface; exclude their vertices from normalization too.
+      if (mode !== TRIANGLES && mode !== TRIANGLE_STRIP && mode !== TRIANGLE_FAN) continue;
       const pos = readAccessor(prim.attributes.POSITION);
       const nV = pos.length / 3;
-      for (let i = 0; i < pos.length; i++) allPos.push(pos[i]);
-      if (prim.indices !== undefined) {
-        const idx = readAccessor(prim.indices);
-        for (let i = 0; i < idx.length; i++) allIdx.push(vBase + idx[i]);
+      const idx = prim.indices === undefined ? null : readAccessor(prim.indices);
+      const count = idx ? idx.length : nV;
+      const vertex = i => vBase + (idx ? idx[i] : i);
+      const start = allIdx.length;
+      if (mode === TRIANGLES) {
+        if (count % 3 !== 0) throw new Error("GLB triangle list has an incomplete face");
+        for (let i = 0; i < count; i++) allIdx.push(vertex(i));
       } else {
-        for (let i = 0; i < nV; i++) allIdx.push(vBase + i);
+        for (let i = 2; i < count; i++) {
+          const a = vertex(mode === TRIANGLE_FAN ? 0 : i - 2);
+          const b = vertex(i - 1);
+          const c = vertex(i);
+          // Strip connectors still count toward winding parity, but are not faces.
+          if (a === b || b === c || c === a) continue;
+          if (mode === TRIANGLE_STRIP && i % 2) allIdx.push(b, a, c);
+          else allIdx.push(a, b, c);
+        }
       }
+      if (allIdx.length === start) continue;
+      for (let i = 0; i < pos.length; i++) allPos.push(pos[i]);
       vBase += nV;
     }
   }
+  if (!allIdx.length) throw new Error("GLB contains no triangles");
   return {
     positions: new Float32Array(allPos),
     indices: new Uint32Array(allIdx),
