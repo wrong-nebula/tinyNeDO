@@ -1,0 +1,98 @@
+// tinyNeDO for Unity: volumetric Stable Neo-Hookean tetrahedral elasticity gradient.
+// A line-for-line port of shaders/tet_grad.wgsl (Apache-2.0); see TinyNedoNet.compute for the porting
+// rules. Gradients go into the fixed-point accumulator of TinyNedoPhysics.compute (grad_acc).
+
+#pragma kernel tet_elastic_grad
+
+struct TetParams {
+    uint num_tets;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+};
+
+StructuredBuffer<TetParams> tp_buf;
+#define tp tp_buf[0]
+StructuredBuffer<uint4> tets;            // (v0, v1, v2, v3)
+StructuredBuffer<float4> tet_dm_inv;     // 3 float4 per tet: rows 0,1,2 of Dm^-1
+StructuredBuffer<float4> tet_mat;        // (vol, mu, lam, pad)
+StructuredBuffer<float4> candidate;      // [N]
+// 8 u32 per vertex: lo.x, lo.y, lo.z, flags, hi.x, hi.y, hi.z, unused (TinyNedoPhysics.compute)
+RWStructuredBuffer<uint> grad_acc;
+
+#define GRAD_FIX_LIMIT 16777216.0
+
+void grad_fix_add(uint word, float c) {
+    if (c == 0.0) { return; }
+    float m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT)) {
+        InterlockedOr(grad_acc[(word & ~7u) + 3u], 1u);
+        return;
+    }
+    float hm = floor(m);
+    uint lo = (uint)round((m - hm) * 4294967296.0);
+    uint hi = (uint)hm;
+    if (c < 0.0) {
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+        lo = 0u - lo;
+    }
+    uint old;
+    InterlockedAdd(grad_acc[word], lo, old);
+    uint dh = hi + (old > ~lo ? 1u : 0u);
+    if (dh != 0u) { InterlockedAdd(grad_acc[word + 4u], dh); }
+}
+
+void add_tet_grad(uint v_idx, float3 g) {
+    uint base = v_idx * 8u;
+    grad_fix_add(base + 0u, g.x);
+    grad_fix_add(base + 1u, g.y);
+    grad_fix_add(base + 2u, g.z);
+}
+
+[numthreads(64, 1, 1)]
+void tet_elastic_grad(uint3 gid : SV_DispatchThreadID) {
+    uint ti = gid.x;
+    if (ti >= tp.num_tets) { return; }
+
+    uint4 t = tets[ti];
+    float3 x0 = candidate[t.x].xyz;
+    float3 d1 = candidate[t.y].xyz - x0;
+    float3 d2 = candidate[t.z].xyz - x0;
+    float3 d3 = candidate[t.w].xyz - x0;
+
+    // Rows of Dm^-1: r0=(m00,m01,m02), r1=(m10,m11,m12), r2=(m20,m21,m22)
+    float3 r0 = tet_dm_inv[ti * 3u + 0u].xyz;
+    float3 r1 = tet_dm_inv[ti * 3u + 1u].xyz;
+    float3 r2 = tet_dm_inv[ti * 3u + 2u].xyz;
+
+    // F = Ds * Dm^-1 -> columns f0, f1, f2
+    float3 f0 = d1 * r0.x + d2 * r1.x + d3 * r2.x;
+    float3 f1 = d1 * r0.y + d2 * r1.y + d3 * r2.y;
+    float3 f2 = d1 * r0.z + d2 * r1.z + d3 * r2.z;
+
+    float3 c0 = cross(f1, f2);
+    float3 c1 = cross(f2, f0);
+    float3 c2 = cross(f0, f1);
+    float J = dot(f0, c0);
+
+    float4 mat = tet_mat[ti];
+    float vol = mat.x;
+    float mu = mat.y;
+    float lam = mat.z;
+    float scale_j = lam * (J - 1.0 - mu / max(lam, 1.0e-6));
+
+    // First Piola-Kirchhoff stress columns p0, p1, p2
+    float3 p0 = vol * (mu * f0 + scale_j * c0);
+    float3 p1 = vol * (mu * f1 + scale_j * c1);
+    float3 p2 = vol * (mu * f2 + scale_j * c2);
+
+    // Nodal gradients: G = P * Dm^-T -> g_k = p0 * r_k.x + p1 * r_k.y + p2 * r_k.z
+    float3 g1 = p0 * r0.x + p1 * r0.y + p2 * r0.z;
+    float3 g2 = p0 * r1.x + p1 * r1.y + p2 * r1.z;
+    float3 g3 = p0 * r2.x + p1 * r2.y + p2 * r2.z;
+
+    add_tet_grad(t.x, -g1 - g2 - g3);
+    add_tet_grad(t.y, g1);
+    add_tet_grad(t.z, g2);
+    add_tet_grad(t.w, g3);
+}

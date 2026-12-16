@@ -1,217 +1,1027 @@
-// ============================================================================
-// Tiny-NeDO v2 — Unity HLSL Physics ComputeShader
-// Anisotropic Stable Neo-Hookean Cloth + Hinges + Wind/Aero + 32 Dynamic Capsules + Bone Pins
-// ============================================================================
-#pragma kernel PrepareStep
-#pragma kernel VertexGradSDF
-#pragma kernel ClothElasticGrad
-#pragma kernel DatApplyPred
-#pragma kernel DatApplyAndAccept
-#pragma kernel FinishStep
+// tinyNeDO for Unity: physics gradients and the self-contact broadphase.
+// A line-for-line port of shaders/physics_grad.wgsl (Apache-2.0); see TinyNedoNet.compute for the porting
+// rules. Section numbers and comments follow the WGSL, which explains the methods.
+//
+// Two bindings differ in type from the WGSL, not in content:
+//   - grad_u32 is float4 per vertex (the WGSL keeps the same 16 bytes as atomic u32 words, written and
+//     read whole by one thread each, never concurrently);
+//   - snapshot's `blocked` word is written with plain stores, as WGSL's atomicStore is.
+//
+// grad_all runs the iteration's gradient passes in one dispatch (see the end of the file); for that the
+// scatter sum is cleared where it is read (TinyNedoGradFix.hlsl), not in vertex_grad_sdf.
 
-uint _NumVerts, _NumFaces, _NumHinges, _NumCapsules, _UsePinTargets;
-float _Dt, _Gravity, _Damping, _Mu, _Bulk, _StretchSlope, _FloorY;
-float4 _WindVec;     // xyz = wind, w = drag
-float4 _AnisoParams; // x = warp, y = weft, z = lift, w = floorY
+#pragma kernel prepare_step
+#pragma kernel vertex_grad_sdf
+#pragma kernel grad_resolve
+#pragma kernel cloth_elastic_grad
+#pragma kernel bp_clear_vt
+#pragma kernel bp_clear_ee
+#pragma kernel bp_extent_faces
+#pragma kernel bp_extent_edges
+#pragma kernel bp_count_faces
+#pragma kernel bp_count_edges
+#pragma kernel bp_scatter_faces
+#pragma kernel bp_scatter_edges
+#pragma kernel bp_query_vt
+#pragma kernel bp_query_ee
+#pragma kernel bp_rebuild_vt
+#pragma kernel bp_rebuild_ee
+#pragma kernel cloth_vt_contact_grad
+#pragma kernel cloth_ee_contact_grad
+#pragma kernel grad_all
 
-RWStructuredBuffer<float4> _PosCurr, _VelCurr, _Inertial, _Candidate, _PredDisp;
-RWStructuredBuffer<uint> _GradU32;
-StructuredBuffer<float4> _RawGrad, _UpdateOut, _Capsules, _PinTargets;
-RWStructuredBuffer<float4> _LastGrad, _LastUpdate, _LogScale;
+struct SimParams {
+    uint num_verts;
+    uint num_faces;
+    uint num_hinges;
+    uint num_edges;
+    float dt;
+    float gravity;
+    float damping;
+    float mu;
+    float bulk;
+    float stretch_slope;
+    float contact_r;
+    float contact_k;
+    float friction;
+    float friction_eps;
+    float query_radius;
+    float curv_thresh;          // >0.5 => spinning sphere (omega_y = sphere_vel.y)
+    float4 pull_target;         // xyz = cursor 3D pos, w = stiffness (0 = inactive)
+    uint pull_vertex;
+    uint max_vt_pairs;
+    float rest_excl_r2;         // Positive enables one-ring exclusion
+    uint hash_table_mask;       // power-of-2 - 1
+    float4 sphere_pos;          // xyz = center, w = radius
+    float4 sphere_vel;          // xyz = vel/omega, w = sdf_stiffness
+    float4 box_pos;             // xyz = center, w = active (>0.5)
+    float4 box_half;            // xyz = half extents, w = pinch_radius
+    float4 box_rot0;            // xyz = local X axis in world, w = box_vx
+    float4 box_rot1;            // xyz = local Y axis in world, w = box_vy
+    float4 box_rot2;            // xyz = local Z axis in world, w = box_vz
+    uint4 ee_params;            // x = max_ee_pairs, y = enable_ee, z = num_capsules, w = use_pin_targets
+    float4 wind_vec;            // xyz = wind velocity (m/s), w = aero drag coeff (0 = off)
+    float4 aniso_params;        // x = warp_scale, y = weft_scale, z = aero_lift, w = floor_y
+};
 
-StructuredBuffer<uint4> _Faces, _Hinges;
-StructuredBuffer<float4> _FaceDmInv;
-StructuredBuffer<float> _FaceArea, _HingeWeight;
+struct Capsule {
+    float4 p0_r;                // xyz = endpoint A, w = radius
+    float4 p1_pad;              // xyz = endpoint B, w = 0
+    float4 vel;                 // xyz = linear velocity, w = 0
+};
 
-void AtomicAddF32(uint idx, float delta) {
-    if (delta == 0.0) return;
-    uint oldBits = _GradU32[idx], orig;
-    [allow_uav_condition]
-    while (true) {
-        uint newBits = asuint(asfloat(oldBits) + delta);
-        InterlockedCompareExchange(_GradU32[idx], oldBits, newBits, orig);
-        if (orig == oldBits) break;
-        oldBits = orig;
+struct CapsuleSet {
+    uint count;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+    Capsule caps[32];
+};
+
+// Group 0: Uniforms & static mesh topology
+StructuredBuffer<SimParams> sim_buf;
+#define sim sim_buf[0]
+StructuredBuffer<uint4> faces;
+StructuredBuffer<float4> face_dm_area;
+StructuredBuffer<float> face_area;
+StructuredBuffer<uint4> hinges;
+StructuredBuffer<float> hinge_weight;
+StructuredBuffer<uint2> edges;
+StructuredBuffer<float4> rest_pos;           // (rx, ry, rz, layer_id)
+
+// Group 1: Dynamic per-vertex state
+RWStructuredBuffer<float4> pos_curr;
+RWStructuredBuffer<float4> vel_curr;
+RWStructuredBuffer<float4> inertial;
+RWStructuredBuffer<float4> candidate;
+RWStructuredBuffer<float4> grad_u32;         // (g.xyz, pinned) per vertex
+RWStructuredBuffer<float4> pred_disp;
+// 8 u32 per vertex: lo.x, lo.y, lo.z, flags, hi.x, hi.y, hi.z, unused (see grad_fix_add)
+RWStructuredBuffer<uint> grad_acc;
+
+// Group 2: Zero-readback self-contact broadphase (VT + EE, section 4)
+RWStructuredBuffer<uint> bp_table;           // bucket starts, counts, state
+RWStructuredBuffer<uint4> bp_cells;          // box records in bucket order
+RWStructuredBuffer<uint2> vt_pairs;          // [max_vt_pairs]
+RWStructuredBuffer<uint> pair_counts;        // [0]=vt, [1]=ee
+RWStructuredBuffer<uint2> ee_pairs;          // [max_ee_pairs]
+// Port only: read-only views of the pair buffers, for the gradient passes. grad_all binds every buffer the
+// four gradient passes use; with these three as UAVs that is 9, and Unity binds at most 8 UAVs a kernel.
+StructuredBuffer<uint2> vt_pairs_in;
+StructuredBuffer<uint> pair_counts_in;
+StructuredBuffer<uint2> ee_pairs_in;
+RWStructuredBuffer<uint4> bp_elems;          // box records in element order
+RWStructuredBuffer<uint2> bp_rank;           // place within the bucket, bucket
+RWStructuredBuffer<uint> bp_q;               // pairs per query, offsets
+
+// Group 3: Dynamic character capsules + kinematic moving bone pins
+StructuredBuffer<CapsuleSet> cap_set_buf;
+#define cap_set cap_set_buf[0]
+StructuredBuffer<float4> pin_targets;        // xyz = target, w > 0.5 active
+
+#define GRAD_FIX_LIMIT 16777216.0
+
+void grad_fix_add(uint word, float c) {
+    if (c == 0.0) { return; }
+    float m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT)) {
+        InterlockedOr(grad_acc[(word & ~7u) + 3u], 1u);
+        return;
     }
+    float hm = floor(m);
+    uint lo = (uint)round((m - hm) * 4294967296.0);
+    uint hi = (uint)hm;
+    if (c < 0.0) {
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+        lo = 0u - lo;
+    }
+    uint old;
+    InterlockedAdd(grad_acc[word], lo, old);
+    uint dh = hi + (old > ~lo ? 1u : 0u); // carry iff old + lo wrapped past 2^32
+    if (dh != 0u) { InterlockedAdd(grad_acc[word + 4u], dh); }
 }
 
-void AddGrad3(uint v, float3 g) {
-    uint b = v * 4u;
-    AtomicAddF32(b, g.x); AtomicAddF32(b+1u, g.y); AtomicAddF32(b+2u, g.z);
+void add_grad_vec3(uint v_idx, float3 g) {
+    uint base = v_idx * 8u;
+    grad_fix_add(base + 0u, g.x);
+    grad_fix_add(base + 1u, g.y);
+    grad_fix_add(base + 2u, g.z);
 }
 
-float4 CapsuleSDF(float3 p, float3 a, float3 b, float r) {
-    float3 ab = b - a;
-    float ab2 = dot(ab, ab);
-    float t = ab2 > 1e-10 ? saturate(dot(p - a, ab) / ab2) : 0.0;
-    float3 rel = p - (a + t * ab);
-    float d = max(length(rel), 1e-6);
-    return float4(rel / d, d - r);
-}
+#include "TinyNedoGradFix.hlsl"
 
-float3 ContactFriction(float gap, float3 n, float3 relU, float r, float k, float muF, float eps) {
-    float pen = max(r - gap, 0.0);
-    if (pen <= 0.0) return 0.0;
-    float load = 3.0 * k * pen * pen;
-    float3 g = -load * n;
-    float3 ut = relU - dot(relU, n) * n;
-    float s = length(ut);
-    if (s > 1e-8 && muF > 0.0) {
-        float dpsi = s < eps ? ((2.0 * s) / eps - (s * s) / (eps * eps)) : 1.0;
-        g += (muF * load * dpsi / s) * ut;
+float3 eval_contact_and_friction(float gap, float3 normal, float3 rel_disp, float radius, float stiffness,
+                                 float mu_f, float eps) {
+    float pen = max(radius - gap, 0.0);
+    if (pen <= 0.0) { return float3(0.0, 0.0, 0.0); }
+    float load = 3.0 * stiffness * pen * pen;
+    float3 g = -load * normal;
+    float3 u_t = rel_disp - dot(rel_disp, normal) * normal;
+    float s = length(u_t);
+    if (s > 1.0e-8 && mu_f > 0.0) {
+        float dpsi = s < eps ? (2.0 * s) / eps - (s * s) / (eps * eps) : 1.0;
+        g += (mu_f * load * dpsi / s) * u_t;
     }
     return g;
 }
 
-float3 ProjectSDF(float3 p) {
-    p.y = max(p.y, _FloorY);
-    uint nc = min(_NumCapsules, 32u);
-    for (uint c = 0u; c < nc; ++c) {
-        float4 c0 = _Capsules[c * 3u], c1 = _Capsules[c * 3u + 1u];
-        if (c0.w > 0.0) {
-            float4 cs = CapsuleSDF(p, c0.xyz, c1.xyz, c0.w);
-            if (cs.w < 0.0) p -= cs.w * cs.xyz;
-        }
-    }
-    return p;
+// Capsule SDF: returns float4(nx, ny, nz, signed_distance)
+float4 eval_capsule_sdf(float3 p, float3 a, float3 b, float r) {
+    float3 ab = b - a;
+    float ab2 = dot(ab, ab);
+    float t = ab2 > 1.0e-10 ? clamp(dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0;
+    float3 q = a + t * ab;
+    float3 rel = p - q;
+    float d = max(length(rel), 1.0e-6);
+    return float4(rel / d, d - r);
 }
 
+// Oriented Rigid ABD Box SDF: returns float4(nx, ny, nz, signed_distance)
+float4 eval_box_sdf(float3 p) {
+    float3 rel = p - sim.box_pos.xyz;
+    float lx = dot(rel, sim.box_rot0.xyz);
+    float ly = dot(rel, sim.box_rot1.xyz);
+    float lz = dot(rel, sim.box_rot2.xyz);
+    float3 lp = float3(lx, ly, lz);
+    float3 q = abs(lp) - sim.box_half.xyz;
+    float3 sgn = float3(
+        lp.x >= 0.0 ? 1.0 : -1.0,
+        lp.y >= 0.0 ? 1.0 : -1.0,
+        lp.z >= 0.0 ? 1.0 : -1.0);
+    float3 out_v = max(q, float3(0.0, 0.0, 0.0));
+    float out_d = length(out_v);
+    float dist;
+    float3 ln;
+    if (out_d > 1.0e-7) {
+        dist = out_d;
+        ln = sgn * (out_v / out_d);
+    } else {
+        if (q.x >= q.y && q.x >= q.z) {
+            dist = q.x;
+            ln = float3(sgn.x, 0.0, 0.0);
+        } else if (q.y >= q.z) {
+            dist = q.y;
+            ln = float3(0.0, sgn.y, 0.0);
+        } else {
+            dist = q.z;
+            ln = float3(0.0, 0.0, sgn.z);
+        }
+    }
+    float3 wn = normalize(ln.x * sim.box_rot0.xyz + ln.y * sim.box_rot1.xyz + ln.z * sim.box_rot2.xyz);
+    return float4(wn, dist);
+}
+
+// ============================================================================
+// 1. prepare_step: Ballistic gravity predictor + kinematic bone pins
+// ============================================================================
 [numthreads(64, 1, 1)]
-void PrepareStep(uint3 gid : SV_DispatchThreadID) {
-    uint i = gid.x; if (i >= _NumVerts) return;
-    float4 p = _PosCurr[i], v = _VelCurr[i];
+void prepare_step(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= sim.num_verts) { return; }
+    float4 p = pos_curr[i];
+    float4 v = vel_curr[i];
     bool pinned = v.w > 0.5;
-    float3 y = p.xyz + (_Dt * exp(-_Damping * _Dt)) * v.xyz;
+    float damp = exp(-sim.damping * sim.dt);
+    float3 y = p.xyz + (sim.dt * damp) * v.xyz;
+
     if (pinned) {
-        float3 tgt = p.xyz;
-        if (_UsePinTargets > 0u) { float4 pt = _PinTargets[i]; if (pt.w > 0.5) tgt = pt.xyz; }
-        _Inertial[i] = float4(tgt, p.w);
-        _Candidate[i] = float4(p.xyz, v.w);
-        _PredDisp[i] = float4(tgt - p.xyz, 1.0);
+        float3 pin_tgt = p.xyz;
+        if (sim.ee_params.w > 0u) {
+            float4 pt = pin_targets[i];
+            if (pt.w > 0.5) {
+                pin_tgt = pt.xyz;
+            }
+        }
+        inertial[i] = float4(pin_tgt, p.w);
+        candidate[i] = float4(p.xyz, v.w);
+        pred_disp[i] = float4(pin_tgt - p.xyz, 1.0);
         return;
     }
-    _Inertial[i] = float4(y, p.w);
-    float3 pred = y; pred.y -= _Gravity * _Dt * _Dt;
-    pred = ProjectSDF(pred);
-    _Candidate[i] = float4(p.xyz, v.w);
-    _PredDisp[i] = float4(pred - p.xyz, 0.0);
-}
 
-[numthreads(64, 1, 1)]
-void VertexGradSDF(uint3 gid : SV_DispatchThreadID) {
-    uint i = gid.x; if (i >= _NumVerts) return;
-    float3 x = _Candidate[i].xyz, xp = _PosCurr[i].xyz, y = _Inertial[i].xyz;
-    float m = _PosCurr[i].w, pf = _VelCurr[i].w;
-    float3 g = (m / (_Dt * _Dt)) * (x - y);
-    g.y += _Gravity * m;
-    float eps = max(0.01 * _Dt, 1e-6);
-    g += ContactFriction(x.y - _FloorY, float3(0, 1, 0), x - xp, 0.012, 5e4, 0.35, eps);
-    uint nc = min(_NumCapsules, 32u);
-    for (uint c = 0u; c < nc; ++c) {
-        float4 c0 = _Capsules[c*3u], c1 = _Capsules[c*3u+1u], cv = _Capsules[c*3u+2u];
-        if (c0.w > 0.0) {
-            float4 cs = CapsuleSDF(x, c0.xyz, c1.xyz, c0.w);
-            if (cs.w < 0.012) g += ContactFriction(cs.w, cs.xyz, (x - xp) - _Dt * cv.xyz, 0.012, 5e4, 0.35, eps);
+    inertial[i] = float4(y, p.w);
+    float3 pred = y;
+    pred.y -= sim.gravity * sim.dt * sim.dt;
+    pred.y = max(pred.y, sim.aniso_params.w);
+    if (sim.sphere_pos.w > 0.0) {
+        float3 rel = pred - sim.sphere_pos.xyz;
+        float dist = max(length(rel), 1.0e-6);
+        if (dist < sim.sphere_pos.w) {
+            pred = sim.sphere_pos.xyz + rel * (sim.sphere_pos.w / dist);
         }
     }
-    uint b = i * 4u;
-    _GradU32[b] = asuint(g.x); _GradU32[b+1u] = asuint(g.y);
-    _GradU32[b+2u] = asuint(g.z); _GradU32[b+3u] = asuint(pf);
+    if (sim.box_pos.w > 0.5) {
+        float4 bs = eval_box_sdf(pred);
+        if (bs.w < 0.0) {
+            pred -= bs.w * bs.xyz;
+        }
+    }
+    uint ncap = min(sim.ee_params.z, 32u);
+    [loop] for (uint ci = 0u; ci < ncap; ci++) {
+        Capsule cap = cap_set.caps[ci];
+        if (cap.p0_r.w > 0.0) {
+            float4 cs = eval_capsule_sdf(pred, cap.p0_r.xyz, cap.p1_pad.xyz, cap.p0_r.w);
+            if (cs.w < 0.0) {
+                pred -= cs.w * cs.xyz;
+            }
+        }
+    }
+    candidate[i] = float4(p.xyz, v.w);
+    pred_disp[i] = float4(pred - p.xyz, 0.0);
 }
 
-float3 NormalDeriv(float3 n, float len, float3 g) { return (g - n * dot(n, g)) / len; }
+// ============================================================================
+// 2. vertex_grad_sdf: Inertia + gravity + Floor/Sphere/Box/Capsules + Pinch
+// ============================================================================
+void vertex_grad_sdf_at(uint3 gid) {
+    uint i = gid.x;
+    if (i >= sim.num_verts) { return; }
 
+    float3 x = candidate[i].xyz;
+    float3 x_prev = pos_curr[i].xyz;
+    float mass = pos_curr[i].w;
+    float3 y = inertial[i].xyz;
+    float pinned_f = vel_curr[i].w;
+
+    float inv_dt2 = 1.0 / (sim.dt * sim.dt);
+    float3 g = (mass * inv_dt2) * (x - y);
+    g.y += sim.gravity * mass;
+
+    float eps = max(sim.friction_eps * sim.dt, 1.0e-6);
+
+    // Floor SDF (y = floor_y)
+    g += eval_contact_and_friction(
+        x.y - sim.aniso_params.w, float3(0.0, 1.0, 0.0), x - x_prev,
+        sim.contact_r, sim.sphere_vel.w, sim.friction, eps);
+
+    // Sphere SDF collider
+    if (sim.sphere_pos.w > 0.0) {
+        float3 rel = x - sim.sphere_pos.xyz;
+        float dist = max(length(rel), 1.0e-6);
+        float3 n = rel / dist;
+        float3 surf_v = sim.curv_thresh > 0.5
+            ? cross(float3(0.0, sim.sphere_vel.y, 0.0), rel)
+            : sim.sphere_vel.xyz;
+        float3 rel_u = (x - x_prev) - sim.dt * surf_v;
+        g += eval_contact_and_friction(
+            dist - sim.sphere_pos.w, n, rel_u,
+            sim.contact_r, sim.sphere_vel.w, sim.friction, eps);
+    }
+
+    // Oriented Rigid ABD Box SDF collider
+    if (sim.box_pos.w > 0.5) {
+        float4 bs = eval_box_sdf(x);
+        float3 bvel = float3(sim.box_rot0.w, sim.box_rot1.w, sim.box_rot2.w);
+        float3 rel_u = (x - x_prev) - sim.dt * bvel;
+        g += eval_contact_and_friction(
+            bs.w, bs.xyz, rel_u,
+            sim.contact_r, sim.sphere_vel.w, sim.friction, eps);
+    }
+
+    // Dynamic Capsule Set (skinned character limbs/torso, up to 32 capsules)
+    uint ncap = min(sim.ee_params.z, 32u);
+    [loop] for (uint ci = 0u; ci < ncap; ci++) {
+        Capsule cap = cap_set.caps[ci];
+        if (cap.p0_r.w > 0.0) {
+            float4 cs = eval_capsule_sdf(x, cap.p0_r.xyz, cap.p1_pad.xyz, cap.p0_r.w);
+            if (cs.w < sim.contact_r) {
+                float3 rel_u = (x - x_prev) - sim.dt * cap.vel.xyz;
+                g += eval_contact_and_friction(
+                    cs.w, cs.xyz, rel_u,
+                    sim.contact_r, sim.sphere_vel.w, sim.friction, eps);
+            }
+        }
+    }
+
+    // Soft Gaussian multi-vertex finger pinch
+    if (sim.pull_target.w > 0.0 && sim.pull_vertex < sim.num_verts) {
+        float4 rp = rest_pos[sim.pull_vertex];
+        float4 rv = rest_pos[i];
+        if (abs(rv.w - rp.w) < 0.5) {
+            float pinch_r = max(sim.box_half.w, 0.06);
+            float3 r_off = rv.xyz - rp.xyz;
+            float d2 = dot(r_off, r_off);
+            if (d2 < pinch_r * pinch_r) {
+                float sigma = pinch_r * 0.48;
+                float w = exp(-d2 / (2.0 * sigma * sigma));
+                float3 target_i = sim.pull_target.xyz + r_off * 0.65;
+                g += (sim.pull_target.w * w) * (x - target_i);
+            }
+        }
+    }
+
+    grad_u32[i] = float4(g, pinned_f);
+    // The WGSL clears this vertex's scatter sum here; grad_take_resolved clears it after reading instead.
+}
+
+// ============================================================================
+// 2b. grad_resolve: add the fixed-point scatter sum to the vertex term
+// ============================================================================
 [numthreads(64, 1, 1)]
-void ClothElasticGrad(uint3 gid : SV_DispatchThreadID) {
-    uint idx = gid.x;
-    if (idx < _NumFaces) {
-        float area = _FaceArea[idx];
-        if (area > 0.0) {
-            uint4 f = _Faces[idx];
-            float3 x0 = _Candidate[f.x].xyz, a = _Candidate[f.y].xyz - x0, b = _Candidate[f.z].xyz - x0;
-            float4 dm = _FaceDmInv[idx];
-            float3 f0 = a * dm.x + b * dm.y, f1 = a * dm.z + b * dm.w;
-            float3 cr = cross(f0, f1);
-            float det = dot(cr, cr), ratio = sqrt(max(det, 1e-20));
-            float ws = max(_AnisoParams.x, 1e-3), wf = max(_AnisoParams.y, 1e-3), bs = min(ws, wf);
-            float muE = _Mu * bs, bulkE = _Bulk * bs;
-            float deriv = det < 1e-20 ? (_StretchSlope * bs) : ((bulkE * (ratio - 1.0) - muE) / (2.0 * ratio));
-            float3 p0 = area * (muE * f0 + (2.0 * deriv) * cross(f1, cr));
-            float3 p1 = area * (muE * f1 + (2.0 * deriv) * cross(cr, f0));
-            float ku = _Mu * max(ws - bs, 0.0), kv = _Mu * max(wf - bs, 0.0);
-            if (ku > 0.0) p0 += (area * ku * (1.0 - 1.0 / max(length(f0), 1e-6))) * f0;
-            if (kv > 0.0) p1 += (area * kv * (1.0 - 1.0 / max(length(f1), 1e-6))) * f1;
-            float3 g1 = p0 * dm.x + p1 * dm.z, g2 = p0 * dm.y + p1 * dm.w;
+void grad_resolve(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= sim.num_verts) { return; }
+    grad_u32[i] = grad_take_resolved(i, grad_u32[i]);
+}
 
-            float3 gAero = 0.0;
-            if (_WindVec.w > 0.0) {
-                float3 nr = cross(a, b); float nl = length(nr);
-                if (nl > 1e-7) {
-                    float3 nh = nr / nl;
-                    float3 vf = (_VelCurr[f.x].xyz + _VelCurr[f.y].xyz + _VelCurr[f.z].xyz) / 3.0;
-                    float3 vr = _WindVec.xyz - vf;
-                    float vm = length(vr); if (vm > 25.0) vr *= (25.0 / vm);
-                    float vn = dot(vr, nh);
-                    gAero = -(1.0 / 3.0) * ((_WindVec.w * 0.5 * nl * abs(vn) * vn) * nh + (_AnisoParams.z * 0.5 * nl * min(vm, 25.0)) * (vr - vn * nh));
+// ============================================================================
+// 3. cloth_elastic_grad: Anisotropic Neo-Hookean + Wind/Aero + Hinge Bending
+// ============================================================================
+float3 normal_deriv(float3 n, float len, float3 g) {
+    return (g - n * dot(n, g)) / len;
+}
+
+void cloth_elastic_grad_at(uint3 gid) {
+    uint idx = gid.x;
+
+    if (idx < sim.num_faces) {
+        float area = face_area[idx];
+        if (area > 0.0) {
+            uint4 f = faces[idx];
+            float3 x0 = candidate[f.x].xyz;
+            float3 a = candidate[f.y].xyz - x0;
+            float3 b = candidate[f.z].xyz - x0;
+            float4 dm = face_dm_area[idx];
+
+            float3 f0 = a * dm.x + b * dm.y;
+            float3 f1 = a * dm.z + b * dm.w;
+            float3 cr = cross(f0, f1);
+            float det = dot(cr, cr);
+            float ratio = sqrt(max(det, 1.0e-20));
+
+            // Isotropic base + rest-zero anisotropic warp (u) / weft (v) fiber stiffness
+            float warp_s = sim.aniso_params.x > 0.0 ? sim.aniso_params.x : 1.0;
+            float weft_s = sim.aniso_params.y > 0.0 ? sim.aniso_params.y : 1.0;
+            float base_s = min(warp_s, weft_s);
+            float mu_eff = sim.mu * base_s;
+            float bulk_eff = sim.bulk * base_s;
+            float deriv = det < 1.0e-20
+                ? sim.stretch_slope * base_s
+                : (bulk_eff * (ratio - 1.0) - mu_eff) / (2.0 * ratio);
+            float3 p0 = area * (mu_eff * f0 + (2.0 * deriv) * cross(f1, cr));
+            float3 p1 = area * (mu_eff * f1 + (2.0 * deriv) * cross(cr, f0));
+
+            float ku = sim.mu * max(warp_s - base_s, 0.0);
+            float kv = sim.mu * max(weft_s - base_s, 0.0);
+            if (ku > 0.0) {
+                float l0 = max(length(f0), 1.0e-6);
+                p0 += (area * ku * (1.0 - 1.0 / l0)) * f0;
+            }
+            if (kv > 0.0) {
+                float l1 = max(length(f1), 1.0e-6);
+                p1 += (area * kv * (1.0 - 1.0 / l1)) * f1;
+            }
+
+            float3 g1 = p0 * dm.x + p1 * dm.z;
+            float3 g2 = p0 * dm.y + p1 * dm.w;
+
+            // Directional wind + aerodynamic drag & lift (gradient = -force)
+            float3 g_aero = float3(0.0, 0.0, 0.0);
+            if (sim.wind_vec.w > 0.0) {
+                float3 n_raw = cross(a, b);
+                float n_len = length(n_raw);
+                if (n_len > 1.0e-7) {
+                    float3 n_hat = n_raw / n_len;
+                    float cur_area = 0.5 * n_len;
+                    float3 v_face = (vel_curr[f.x].xyz + vel_curr[f.y].xyz + vel_curr[f.z].xyz) * (1.0 / 3.0);
+                    float3 v_rel = sim.wind_vec.xyz - v_face;
+                    float v_mag = length(v_rel);
+                    if (v_mag > 25.0) { v_rel *= (25.0 / v_mag); }
+                    float vn = dot(v_rel, n_hat);
+                    float3 v_tan = v_rel - vn * n_hat;
+                    float3 f_drag = (sim.wind_vec.w * cur_area * abs(vn) * vn) * n_hat;
+                    float3 f_lift = (sim.aniso_params.z * cur_area * min(v_mag, 25.0)) * v_tan;
+                    g_aero = -(1.0 / 3.0) * (f_drag + f_lift);
                 }
             }
-            AddGrad3(f.x, -g1 - g2 + gAero); AddGrad3(f.y, g1 + gAero); AddGrad3(f.z, g2 + gAero);
+
+            add_grad_vec3(f.x, -g1 - g2 + g_aero);
+            add_grad_vec3(f.y, g1 + g_aero);
+            add_grad_vec3(f.z, g2 + g_aero);
         }
     }
-    if (idx < _NumHinges) {
-        float hw = _HingeWeight[idx];
+
+    if (idx < sim.num_hinges) {
+        float hw = hinge_weight[idx];
         if (hw > 0.0) {
-            uint4 h = _Hinges[idx];
-            float3 x0 = _Candidate[h.x].xyz, x1 = _Candidate[h.y].xyz, x2 = _Candidate[h.z].xyz, x3 = _Candidate[h.w].xyz;
-            float3 a = x2-x0, b = x3-x0, c = x3-x1, d = x2-x1;
-            float3 first = cross(a,b), second = cross(c,d), edge = x3-x2;
-            float al = length(first), bl = length(second), el = length(edge);
-            if (al >= 1e-6 && bl >= 1e-6 && el >= 1e-6) {
-                float3 n1 = first/al, n2 = second/bl, t = edge/el, cr = cross(n1,n2);
-                float ca = dot(n1,n2), sa = dot(t,cr), ang = atan2(sa, ca);
-                float sc = hw * ang / max(ca*ca + sa*sa, 1e-12);
-                float3 g1 = NormalDeriv(n1, al, (-sa*sc)*n2 + (ca*sc)*cross(n2, t));
-                float3 g2 = NormalDeriv(n2, bl, (-sa*sc)*n1 + (ca*sc)*cross(t, n1));
-                float3 ge = NormalDeriv(t, el, (ca*sc)*cr);
-                float3 ga = cross(b,g1), gb = cross(g1,a), gc = cross(d,g2), gd = cross(g2,c);
-                AddGrad3(h.x, -ga-gb); AddGrad3(h.y, -gc-gd); AddGrad3(h.z, ga+gd-ge); AddGrad3(h.w, gb+gc+ge);
+            uint4 h = hinges[idx];
+            float3 x0 = candidate[h.x].xyz;
+            float3 x1 = candidate[h.y].xyz;
+            float3 x2 = candidate[h.z].xyz;
+            float3 x3 = candidate[h.w].xyz;
+            float3 a = x2 - x0;
+            float3 b = x3 - x0;
+            float3 c = x3 - x1;
+            float3 d = x2 - x1;
+            float3 first = cross(a, b);
+            float3 second = cross(c, d);
+            float3 edge = x3 - x2;
+            float al = length(first);
+            float bl = length(second);
+            float el = length(edge);
+            if (al >= 1.0e-6 && bl >= 1.0e-6 && el >= 1.0e-6) {
+                float3 n1 = first / al;
+                float3 n2 = second / bl;
+                float3 t = edge / el;
+                float3 cr = cross(n1, n2);
+                float ca = dot(n1, n2);
+                float sa = dot(t, cr);
+                float angle = atan2(sa, ca);
+                float sc = hw * angle / max(ca * ca + sa * sa, 1.0e-12);
+                float dc = -sa * sc;
+                float ds = ca * sc;
+                float3 g1 = normal_deriv(n1, al, dc * n2 + ds * cross(n2, t));
+                float3 g2 = normal_deriv(n2, bl, dc * n1 + ds * cross(t, n1));
+                float3 ge = normal_deriv(t, el, ds * cr);
+                float3 ga = cross(b, g1);
+                float3 gb = cross(g1, a);
+                float3 gc = cross(d, g2);
+                float3 gd = cross(g2, c);
+                add_grad_vec3(h.x, -ga - gb);
+                add_grad_vec3(h.y, -gc - gd);
+                add_grad_vec3(h.z, ga + gd - ge);
+                add_grad_vec3(h.w, gb + gc + ge);
             }
         }
     }
 }
 
-[numthreads(64, 1, 1)]
-void DatApplyPred(uint3 gid : SV_DispatchThreadID) {
-    uint i = gid.x; if (i >= _NumVerts) return;
-    float3 cur = _PosCurr[i].xyz;
-    float pf = _VelCurr[i].w;
-    float3 prop = pf > 0.5 ? (cur + _PredDisp[i].xyz) : ProjectSDF(cur + _PredDisp[i].xyz);
-    _Candidate[i] = float4(prop, pf);
+// ============================================================================
+// 4. Zero-Readback Spatial Hash Broadphase (VT + EE): see physics_grad.wgsl for the method
+// ============================================================================
+#define BP_H 0u
+#define BP_KEPT 1u
+#define BP_HLIM 2u
+#define BP_RAN 3u
+#define BP_NONE 0xffffffffu
+#define PAIR_BATCH 8u
+// Port only: a query checks at most BP_MAX_VISITS records. Upstream checks every record of a visited
+// bucket. When a mesh blows up, one bucket can hold most of the mesh and each query's thread walks it
+// once per visited cell, long enough for Windows to reset the GPU (TDR, after 2 s), which takes Unity
+// down with it. A query that reaches the limit stops and holds its own vertices (blocked), as the
+// rebuild holds the vertices of the pairs it drops. The conformance scenes give the same bits without it.
+#define BP_MAX_VISITS 32768u
+
+uint bp_state(uint k) {
+    return 2u * (sim.hash_table_mask + 1u) + k;
 }
 
-[numthreads(64, 1, 1)]
-void DatApplyAndAccept(uint3 gid : SV_DispatchThreadID) {
-    uint i = gid.x;
-    if (i == 0u) _LogScale[0] = _LogScale[1];
-    if (i >= _NumVerts) return;
-    float3 cur = _Candidate[i].xyz;
-    float pf = _VelCurr[i].w;
-    float3 prop = cur;
-    if (pf <= 0.5) {
-        float3 d = _UpdateOut[i].xyz;
-        float3 off = cur - _PosCurr[i].xyz, noff = off + d;
-        float nl = length(noff); if (nl > 0.02) d = noff * (0.02 / nl) - off;
-        prop = ProjectSDF(cur + d);
+float bp_cell_size() {
+    uint h = bp_table[bp_state(BP_H)];
+    return max((sim.query_radius + asfloat(h)) * 1.01, 1.0e-4);
+}
+
+int3 bp_cell(float3 x, float s) {
+    return (int3)floor(x / s);
+}
+
+uint cell_bucket(int3 c) {
+    uint h = (asuint(c.x) * 73856093u) ^ (asuint(c.y) * 19349663u) ^ (asuint(c.z) * 83492791u);
+    return h & sim.hash_table_mask;
+}
+
+int3 bp_window(int3 c0, int3 c1) {
+    return clamp(c1 - c0, int3(0, 0, 0), int3(4, 4, 4));
+}
+
+uint cell_key(int3 c) {
+    uint3 u = asuint(c) & uint3(1023u, 1023u, 1023u);
+    return u.x | (u.y << 10u) | (u.z << 20u);
+}
+
+struct QueryVertex {
+    float3 pos;
+    uint blocked;
+};
+RWStructuredBuffer<QueryVertex> snapshot;
+StructuredBuffer<uint> graph;
+
+void block_pair(uint4 ids) {
+    [unroll] for (uint i = 0u; i < 4u; i++) {
+        snapshot[ids[i]].blocked = 1u;
     }
-    _Candidate[i] = float4(prop, pf);
-    _LastGrad[i] = _RawGrad[i];
-    _LastUpdate[i] = float4(prop - cur, 0.0);
+}
+
+bool adjacent(uint v, uint3 ids) {
+    if (any(uint3(v, v, v) == ids)) { return true; }
+    if (sim.rest_excl_r2 <= 0.0) { return false; }
+    [loop] for (uint k = graph[v]; k < graph[v + 1u]; k++) {
+        uint nb = graph[sim.num_verts + 1u + k];
+        if (any(uint3(nb, nb, nb) == ids)) { return true; }
+    }
+    return false;
+}
+
+groupshared uint wg_h;
+
+void bp_clear_table(uint i) {
+    uint t = sim.hash_table_mask + 1u;
+    if (i < t) {
+        bp_table[t + i] = 0u;
+    }
+    if (i == 0u) {
+        bp_table[bp_state(BP_H)] = 0u;
+        bp_table[bp_state(BP_RAN)] = 1u;
+    }
 }
 
 [numthreads(64, 1, 1)]
-void FinishStep(uint3 gid : SV_DispatchThreadID) {
-    uint i = gid.x; if (i >= _NumVerts) return;
-    float4 prev = _PosCurr[i], nxt = _Candidate[i];
-    _PosCurr[i] = float4(nxt.xyz, prev.w);
-    _VelCurr[i] = float4((nxt.xyz - prev.xyz) / _Dt, _VelCurr[i].w);
+void bp_clear_vt(uint3 gid : SV_DispatchThreadID) {
+    bp_clear_table(gid.x);
+    if (gid.x < sim.num_verts) {
+        snapshot[gid.x].pos = candidate[gid.x].xyz;
+        snapshot[gid.x].blocked = 0u;
+    }
+    if (gid.x == 0u) {
+        pair_counts[0] = 0u;
+        pair_counts[1] = 0u;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void bp_clear_ee(uint3 gid : SV_DispatchThreadID) {
+    bp_clear_table(gid.x);
+    if (gid.x == 0u) {
+        pair_counts[1] = 0u;
+    }
+}
+
+void bp_store_box(uint e, float3 lo, float3 hi, uint id) {
+    bp_elems[2u * e] = uint4(asuint(lo), id);
+    bp_elems[2u * e + 1u] = uint4(asuint(hi), 0u);
+}
+
+uint bp_half_extent(float3 lo, float3 hi) {
+    float3 h = 0.5 * (hi - lo);
+    return asuint(max(h.x, max(h.y, h.z)));
+}
+
+[numthreads(64, 1, 1)]
+void bp_extent_faces(uint3 gid : SV_DispatchThreadID, uint li : SV_GroupIndex) {
+    if (li == 0u) { wg_h = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+    uint f_id = gid.x;
+    if (f_id < sim.num_faces) {
+        uint4 f = faces[f_id];
+        if (f.w != 0u) {
+            bp_store_box(f_id, float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), BP_NONE);
+        } else {
+            float3 a = candidate[f.x].xyz;
+            float3 b = candidate[f.y].xyz;
+            float3 c = candidate[f.z].xyz;
+            float3 lo = min(a, min(b, c));
+            float3 hi = max(a, max(b, c));
+            bp_store_box(f_id, lo, hi, f_id);
+            InterlockedMax(wg_h, bp_half_extent(lo, hi));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (li == 0u) { InterlockedMax(bp_table[bp_state(BP_H)], wg_h); }
+}
+
+[numthreads(64, 1, 1)]
+void bp_extent_edges(uint3 gid : SV_DispatchThreadID, uint li : SV_GroupIndex) {
+    if (li == 0u) { wg_h = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+    uint e_id = gid.x;
+    if (e_id < sim.num_edges) {
+        uint2 e = edges[e_id];
+        float3 p = candidate[e.x].xyz;
+        float3 q = candidate[e.y].xyz;
+        float3 lo = min(p, q);
+        float3 hi = max(p, q);
+        bp_store_box(e_id, lo, hi, e_id);
+        InterlockedMax(wg_h, bp_half_extent(lo, hi));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (li == 0u) { InterlockedMax(bp_table[bp_state(BP_H)], wg_h); }
+}
+
+void bp_count(uint e) {
+    uint4 r0 = bp_elems[2u * e];
+    if (r0.w == BP_NONE) {
+        bp_rank[e] = uint2(BP_NONE, 0u);
+        return;
+    }
+    uint4 r1 = bp_elems[2u * e + 1u];
+    float3 centre = 0.5 * (asfloat(r0.xyz) + asfloat(r1.xyz));
+    int3 cell = bp_cell(centre, bp_cell_size());
+    uint b = cell_bucket(cell);
+    uint t = sim.hash_table_mask + 1u;
+    uint rank;
+    InterlockedAdd(bp_table[t + b], 1u, rank);
+    bp_rank[e] = uint2(rank, b);
+    uint4 r1w = r1;
+    r1w.w = cell_key(cell);
+    bp_elems[2u * e + 1u] = r1w;
+}
+
+[numthreads(64, 1, 1)]
+void bp_count_faces(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x < sim.num_faces) { bp_count(gid.x); }
+}
+
+[numthreads(64, 1, 1)]
+void bp_count_edges(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x < sim.num_edges) { bp_count(gid.x); }
+}
+
+void bp_scatter(uint e) {
+    uint2 rb = bp_rank[e];
+    if (rb.x == BP_NONE) { return; }
+    uint slot = bp_table[rb.y] + rb.x;
+    bp_cells[2u * slot] = bp_elems[2u * e];
+    bp_cells[2u * slot + 1u] = bp_elems[2u * e + 1u];
+}
+
+[numthreads(64, 1, 1)]
+void bp_scatter_faces(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x < sim.num_faces) { bp_scatter(gid.x); }
+}
+
+[numthreads(64, 1, 1)]
+void bp_scatter_edges(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x < sim.num_edges) { bp_scatter(gid.x); }
+}
+
+void flush_vt(uint v_id, uint batch[PAIR_BATCH], uint nb) {
+    uint base;
+    InterlockedAdd(pair_counts[0], nb, base);
+    [loop] for (uint k = 0u; k < nb; k++) {
+        if (base + k < sim.max_vt_pairs) { vt_pairs[base + k] = uint2(v_id, batch[k]); }
+    }
+}
+
+void flush_ee(uint e0, uint batch[PAIR_BATCH], uint nb) {
+    uint base;
+    InterlockedAdd(pair_counts[1], nb, base);
+    [loop] for (uint k = 0u; k < nb; k++) {
+        if (base + k < sim.ee_params.x) { ee_pairs[base + k] = uint2(e0, batch[k]); }
+    }
+}
+
+// The VT pairs of vertex v_id: appended (rebuild false) or written from vt_pairs[off]
+// (rebuild true). Returns how many there are. BP_NONE marks a dropped query.
+uint bp_visit_vt(uint v_id, bool rebuild, uint off) {
+    float3 p = snapshot[v_id].pos;
+    float s = bp_cell_size();
+    float r2 = sim.query_radius * sim.query_radius;
+    uint t = sim.hash_table_mask + 1u;
+    int3 c0 = bp_cell(p - float3(s, s, s), s);
+    int3 nc = bp_window(c0, bp_cell(p + float3(s, s, s), s));
+    uint batch[PAIR_BATCH];
+    [unroll] for (uint z = 0u; z < PAIR_BATCH; z++) { batch[z] = 0u; }
+    uint nb = 0u;
+    uint n = 0u;
+    uint visits = 0u;
+    [loop] for (int dz = 0; dz <= nc.z && visits <= BP_MAX_VISITS; dz++) {
+        [loop] for (int dy = 0; dy <= nc.y && visits <= BP_MAX_VISITS; dy++) {
+            [loop] for (int dx = 0; dx <= nc.x && visits <= BP_MAX_VISITS; dx++) {
+                int3 cell = c0 + int3(dx, dy, dz);
+                uint key = cell_key(cell);
+                uint b = cell_bucket(cell);
+                uint beg = bp_table[b];
+                uint end_ = beg + bp_table[t + b];
+                [loop] for (uint i = beg; i < end_; i++) {
+                    if (++visits > BP_MAX_VISITS) { break; }
+                    uint4 r1 = bp_cells[2u * i + 1u];
+                    if (r1.w != key) { continue; }
+                    uint4 r0 = bp_cells[2u * i];
+                    float3 gap = max(max(asfloat(r0.xyz) - p, p - asfloat(r1.xyz)), float3(0.0, 0.0, 0.0));
+                    if (!(dot(gap, gap) <= r2)) { continue; }
+                    uint f_id = r0.w;
+                    uint4 f = faces[f_id];
+                    if (adjacent(v_id, f.xyz)) { continue; }
+                    if (rebuild) {
+                        if (off == BP_NONE) { block_pair(uint4(v_id, f.xyz)); }
+                        else { vt_pairs[off + n] = uint2(v_id, f_id); }
+                    } else {
+                        batch[nb] = f_id;
+                        nb++;
+                        if (nb == PAIR_BATCH) {
+                            flush_vt(v_id, batch, nb);
+                            nb = 0u;
+                        }
+                    }
+                    n++;
+                }
+            }
+        }
+    }
+    if (nb > 0u) { flush_vt(v_id, batch, nb); }
+    if (visits > BP_MAX_VISITS) { snapshot[v_id].blocked = 1u; }
+    return n;
+}
+
+// The EE pairs (e0, e1 > e0) of edge e0, as bp_visit_vt.
+uint bp_visit_ee(uint e0, bool rebuild, uint off) {
+    uint2 ea = edges[e0];
+    float3 p0 = snapshot[ea.x].pos;
+    float3 q0 = snapshot[ea.y].pos;
+    float3 lo0 = min(p0, q0);
+    float3 hi0 = max(p0, q0);
+    float s = bp_cell_size();
+    float r2 = sim.query_radius * sim.query_radius;
+    uint t = sim.hash_table_mask + 1u;
+    int3 c0 = bp_cell(lo0 - float3(s, s, s), s);
+    int3 nc = bp_window(c0, bp_cell(hi0 + float3(s, s, s), s));
+    uint batch[PAIR_BATCH];
+    [unroll] for (uint z = 0u; z < PAIR_BATCH; z++) { batch[z] = 0u; }
+    uint nb = 0u;
+    uint n = 0u;
+    uint visits = 0u;
+    [loop] for (int dz = 0; dz <= nc.z && visits <= BP_MAX_VISITS; dz++) {
+        [loop] for (int dy = 0; dy <= nc.y && visits <= BP_MAX_VISITS; dy++) {
+            [loop] for (int dx = 0; dx <= nc.x && visits <= BP_MAX_VISITS; dx++) {
+                int3 cell = c0 + int3(dx, dy, dz);
+                uint key = cell_key(cell);
+                uint b = cell_bucket(cell);
+                uint beg = bp_table[b];
+                uint end_ = beg + bp_table[t + b];
+                [loop] for (uint i = beg; i < end_; i++) {
+                    if (++visits > BP_MAX_VISITS) { break; }
+                    uint4 r1 = bp_cells[2u * i + 1u];
+                    if (r1.w != key) { continue; }
+                    uint4 r0 = bp_cells[2u * i];
+                    uint e1 = r0.w;
+                    if (e0 >= e1) { continue; }
+                    float3 gap = max(max(lo0 - asfloat(r1.xyz), asfloat(r0.xyz) - hi0), float3(0.0, 0.0, 0.0));
+                    if (!(dot(gap, gap) <= r2)) { continue; }
+                    uint2 eb = edges[e1];
+                    if (adjacent(ea.x, eb.xyy) || adjacent(ea.y, eb.xyy)) { continue; }
+                    if (rebuild) {
+                        if (off == BP_NONE) { block_pair(uint4(ea, eb)); }
+                        else { ee_pairs[off + n] = uint2(e0, e1); }
+                    } else {
+                        batch[nb] = e1;
+                        nb++;
+                        if (nb == PAIR_BATCH) {
+                            flush_ee(e0, batch, nb);
+                            nb = 0u;
+                        }
+                    }
+                    n++;
+                }
+            }
+        }
+    }
+    if (nb > 0u) { flush_ee(e0, batch, nb); }
+    if (visits > BP_MAX_VISITS) { snapshot[ea.x].blocked = 1u; snapshot[ea.y].blocked = 1u; }
+    return n;
+}
+
+[numthreads(64, 1, 1)]
+void bp_query_vt(uint3 gid : SV_DispatchThreadID) {
+    uint v_id = gid.x;
+    if (v_id >= sim.num_verts) { return; }
+    bp_q[v_id] = bp_visit_vt(v_id, false, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void bp_query_ee(uint3 gid : SV_DispatchThreadID) {
+    uint e0 = gid.x;
+    if (sim.ee_params.y == 0u || e0 >= sim.num_edges) { return; }
+    bp_q[e0] = bp_visit_ee(e0, false, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void bp_rebuild_vt(uint3 gid : SV_DispatchThreadID) {
+    uint v_id = gid.x;
+    if (v_id >= sim.num_verts) { return; }
+    uint n = bp_q[v_id];
+    uint off = bp_q[sim.num_verts + v_id];
+    if (n == 0u) { return; }
+    if (off + n > sim.max_vt_pairs) {
+        bp_visit_vt(v_id, true, BP_NONE);
+        return;
+    }
+    bp_visit_vt(v_id, true, off);
+    InterlockedMax(bp_table[bp_state(BP_KEPT)], off + n);
+}
+
+[numthreads(64, 1, 1)]
+void bp_rebuild_ee(uint3 gid : SV_DispatchThreadID) {
+    uint e0 = gid.x;
+    if (sim.ee_params.y == 0u || e0 >= sim.num_edges) { return; }
+    uint n = bp_q[e0];
+    uint off = bp_q[sim.num_edges + e0];
+    if (n == 0u) { return; }
+    if (off + n > sim.ee_params.x) {
+        bp_visit_ee(e0, true, BP_NONE);
+        return;
+    }
+    bp_visit_ee(e0, true, off);
+    InterlockedMax(bp_table[bp_state(BP_KEPT)], off + n);
+}
+
+// Closest point on triangle (Ericson)
+float3 tri_closest_bary(float3 a, float3 b, float3 c, float3 p) {
+    float3 ab = b - a; float3 ac = c - a; float3 ap = p - a;
+    float d1 = dot(ab, ap); float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { return float3(1.0, 0.0, 0.0); }
+    float3 bp = p - b;
+    float d3 = dot(ab, bp); float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { return float3(0.0, 1.0, 0.0); }
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        float v = d1 / (d1 - d3);
+        return float3(1.0 - v, v, 0.0);
+    }
+    float3 cp = p - c;
+    float d5 = dot(ab, cp); float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { return float3(0.0, 0.0, 1.0); }
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        float w = d2 / (d2 - d6);
+        return float3(1.0 - w, 0.0, w);
+    }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        float w2 = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return float3(0.0, 1.0 - w2, w2);
+    }
+    float denom = 1.0 / max(va + vb + vc, 1.0e-12);
+    float v2 = vb * denom;
+    float w3 = vc * denom;
+    return float3(1.0 - v2 - w3, v2, w3);
+}
+
+// Closest parameters (s, t) in [0,1]^2 between segments (p1,q1) and (p2,q2) (Ericson 5.1.9)
+float2 seg_seg_closest(float3 p1, float3 q1, float3 p2, float3 q2) {
+    float3 d1 = q1 - p1;
+    float3 d2 = q2 - p2;
+    float3 r = p1 - p2;
+    float a = dot(d1, d1);
+    float e = dot(d2, d2);
+    float f = dot(d2, r);
+    float s = 0.0;
+    float t = 0.0;
+    if (a <= 1.0e-12 && e <= 1.0e-12) {
+        return float2(0.0, 0.0);
+    }
+    if (a <= 1.0e-12) {
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        float c = dot(d1, r);
+        if (e <= 1.0e-12) {
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            float b = dot(d1, d2);
+            float denom = a * e - b * b;
+            if (denom > 1.0e-12) {
+                s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+            }
+            t = (b * s + f) / e;
+            if (t < 0.0) {
+                t = 0.0;
+                s = clamp(-c / a, 0.0, 1.0);
+            } else if (t > 1.0) {
+                t = 1.0;
+                s = clamp((b - c) / a, 0.0, 1.0);
+            }
+        }
+    }
+    return float2(s, t);
+}
+
+// ============================================================================
+// 5. cloth_vt_contact_grad & cloth_ee_contact_grad (indirect dispatches)
+// ============================================================================
+void cloth_vt_contact_grad_at(uint3 gid) {
+    uint pair_idx = gid.x;
+    uint vt_n = pair_counts_in[0];
+    if (pair_idx >= vt_n) { return; }
+
+    uint2 pair = vt_pairs_in[pair_idx];
+    uint v_id = pair.x;
+    uint4 f = faces[pair.y];
+    float3 p = candidate[v_id].xyz;
+    float3 a = candidate[f.x].xyz;
+    float3 b = candidate[f.y].xyz;
+    float3 c = candidate[f.z].xyz;
+
+    float3 bary = tri_closest_bary(a, b, c, p);
+    float3 closest = bary.x * a + bary.y * b + bary.z * c;
+    float3 sep = p - closest;
+    float dist = length(sep);
+    if (dist >= sim.contact_r || dist <= 1.0e-8) { return; }
+
+    float3 normal = sep / dist;
+    float3 rel_u = (p - pos_curr[v_id].xyz)
+                 - bary.x * (a - pos_curr[f.x].xyz)
+                 - bary.y * (b - pos_curr[f.y].xyz)
+                 - bary.z * (c - pos_curr[f.z].xyz);
+    float eps = max(sim.friction_eps * sim.dt, 1.0e-6);
+    float3 force = eval_contact_and_friction(
+        dist, normal, rel_u, sim.contact_r, sim.contact_k, sim.friction, eps);
+
+    add_grad_vec3(v_id, force);
+    add_grad_vec3(f.x, -bary.x * force);
+    add_grad_vec3(f.y, -bary.y * force);
+    add_grad_vec3(f.z, -bary.z * force);
+}
+
+void cloth_ee_contact_grad_at(uint3 gid) {
+    uint pair_idx = gid.x;
+    uint ee_n = pair_counts_in[1];
+    if (pair_idx >= ee_n) { return; }
+
+    uint2 pair = ee_pairs_in[pair_idx];
+    uint2 ea = edges[pair.x];
+    uint2 eb = edges[pair.y];
+    float3 p1 = candidate[ea.x].xyz; float3 q1 = candidate[ea.y].xyz;
+    float3 p2 = candidate[eb.x].xyz; float3 q2 = candidate[eb.y].xyz;
+
+    float2 st = seg_seg_closest(p1, q1, p2, q2);
+    float s = st.x; float t = st.y;
+    // WGSL mix(e1, e2, e3) is e1 * (1 - e3) + e2 * e3 (HLSL lerp rounds differently)
+    float3 c1 = p1 * (1.0 - s) + q1 * s;
+    float3 c2 = p2 * (1.0 - t) + q2 * t;
+    float3 sep = c1 - c2;
+    float dist = length(sep);
+    if (dist >= sim.contact_r || dist <= 1.0e-8) { return; }
+
+    float3 normal = sep / dist;
+    float3 rel_u = (1.0 - s) * (p1 - pos_curr[ea.x].xyz) + s * (q1 - pos_curr[ea.y].xyz)
+                 - (1.0 - t) * (p2 - pos_curr[eb.x].xyz) - t * (q2 - pos_curr[eb.y].xyz);
+    float eps = max(sim.friction_eps * sim.dt, 1.0e-6);
+    float3 force = eval_contact_and_friction(
+        dist, normal, rel_u, sim.contact_r, sim.contact_k * 0.5, sim.friction, eps);
+
+    add_grad_vec3(ea.x, (1.0 - s) * force);
+    add_grad_vec3(ea.y, s * force);
+    add_grad_vec3(eb.x, -(1.0 - t) * force);
+    add_grad_vec3(eb.y, -t * force);
+}
+
+// ============================================================================
+// The passes' kernels, over the bodies above, and grad_all: vertex_grad_sdf, cloth_elastic_grad,
+// cloth_vt_contact_grad and cloth_ee_contact_grad in one dispatch, its workgroups those passes' workgroups
+// in that order (build_indirect writes the total). The passes write different words (grad_u32) or add
+// integers (grad_fix_add), so together they give the same bits as one after another.
+// ============================================================================
+[numthreads(64, 1, 1)]
+void vertex_grad_sdf(uint3 gid : SV_DispatchThreadID) { vertex_grad_sdf_at(gid); }
+
+[numthreads(64, 1, 1)]
+void cloth_elastic_grad(uint3 gid : SV_DispatchThreadID) { cloth_elastic_grad_at(gid); }
+
+[numthreads(64, 1, 1)]
+void cloth_vt_contact_grad(uint3 gid : SV_DispatchThreadID) { cloth_vt_contact_grad_at(gid); }
+
+[numthreads(64, 1, 1)]
+void cloth_ee_contact_grad(uint3 gid : SV_DispatchThreadID) { cloth_ee_contact_grad_at(gid); }
+
+[numthreads(64, 1, 1)]
+void grad_all(uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint g = wid.x;
+    uint gv = (sim.num_verts + 63u) / 64u;
+    uint ge = (max(sim.num_faces, sim.num_hinges) + 63u) / 64u;
+    uint gt = (pair_counts_in[0] + 63u) / 64u;
+    if (g < gv) { vertex_grad_sdf_at(uint3(g * 64u + lid.x, 0u, 0u)); return; }
+    g -= gv;
+    if (g < ge) { cloth_elastic_grad_at(uint3(g * 64u + lid.x, 0u, 0u)); return; }
+    g -= ge;
+    if (g < gt) { cloth_vt_contact_grad_at(uint3(g * 64u + lid.x, 0u, 0u)); return; }
+    g -= gt;
+    cloth_ee_contact_grad_at(uint3(g * 64u + lid.x, 0u, 0u));
 }

@@ -1,0 +1,86 @@
+// TinyNedoRender.compute: the solver's positions into a Unity mesh's vertex buffer, with smooth normals,
+// without reading anything back. The normals are shaders/normals.wgsl's: face normals summed per vertex
+// in fixed point (so the sum does not depend on the order), normalised when written.
+//
+// The simulation runs in world space on welded vertices; a render vertex (one of several at a UV seam or a
+// hard edge) takes its welded vertex's position and normal, in the renderer's local space.
+
+#pragma kernel clear_normals
+#pragma kernel accum_normals
+#pragma kernel write_vertices
+
+uint num_verts;        // simulated (welded) vertices
+uint num_faces;
+uint num_render;       // vertices of the render mesh
+uint vb_stride;        // bytes per vertex in the render mesh's stream 0
+uint vb_pos_offset;    // bytes; position, 3 x float32
+uint vb_nrm_offset;    // bytes; normal, 3 x float32; 0xffffffff: none
+float4x4 world_to_local;
+float4x4 local_to_world;
+float normal_sign;     // -1 under a mirroring transform: its world-space face normals point the other way
+
+StructuredBuffer<float4> n_pos;          // the solver's positions (xyz, mass)
+StructuredBuffer<uint4> n_faces;         // a, b, c, flag
+RWStructuredBuffer<int> n_acc;           // 4 per vertex: fixed-point normal sum
+StructuredBuffer<uint> render_to_sim;    // per render vertex: its simulated vertex
+RWByteAddressBuffer vb;                  // the render mesh's stream 0
+
+static const float NORM_SCALE = 32768.0;
+
+[numthreads(64, 1, 1)]
+void clear_normals(uint3 gid : SV_DispatchThreadID)
+{
+    uint i = gid.x;
+    if (i >= num_verts) { return; }
+    uint b = i * 4u;
+    n_acc[b + 0u] = 0;
+    n_acc[b + 1u] = 0;
+    n_acc[b + 2u] = 0;
+}
+
+[numthreads(64, 1, 1)]
+void accum_normals(uint3 gid : SV_DispatchThreadID)
+{
+    uint fi = gid.x;
+    if (fi >= num_faces) { return; }
+    uint4 f = n_faces[fi];
+    if (f.w != 0u) { return; }
+    float3 a = n_pos[f.x].xyz;
+    float3 b = n_pos[f.y].xyz;
+    float3 c = n_pos[f.z].xyz;
+    float3 cr = cross(b - a, c - a);
+    float len = length(cr);
+    if (len < 1.0e-10) { return; }
+    float3 fnrm = cr / len;
+    int ix = (int)round(fnrm.x * NORM_SCALE);
+    int iy = (int)round(fnrm.y * NORM_SCALE);
+    int iz = (int)round(fnrm.z * NORM_SCALE);
+    int dummy;
+    uint bx = f.x * 4u;
+    InterlockedAdd(n_acc[bx + 0u], ix, dummy); InterlockedAdd(n_acc[bx + 1u], iy, dummy); InterlockedAdd(n_acc[bx + 2u], iz, dummy);
+    uint by = f.y * 4u;
+    InterlockedAdd(n_acc[by + 0u], ix, dummy); InterlockedAdd(n_acc[by + 1u], iy, dummy); InterlockedAdd(n_acc[by + 2u], iz, dummy);
+    uint bz = f.z * 4u;
+    InterlockedAdd(n_acc[bz + 0u], ix, dummy); InterlockedAdd(n_acc[bz + 1u], iy, dummy); InterlockedAdd(n_acc[bz + 2u], iz, dummy);
+}
+
+[numthreads(64, 1, 1)]
+void write_vertices(uint3 gid : SV_DispatchThreadID)
+{
+    uint r = gid.x;
+    if (r >= num_render) { return; }
+    uint i = render_to_sim[r];
+    uint base_addr = r * vb_stride;
+    float3 p = mul(world_to_local, float4(n_pos[i].xyz, 1.0)).xyz;
+    vb.Store3(base_addr + vb_pos_offset, asuint(p));
+    if (vb_nrm_offset != 0xffffffffu)
+    {
+        uint b = i * 4u;
+        float3 raw = float3((float)n_acc[b + 0u], (float)n_acc[b + 1u], (float)n_acc[b + 2u]);
+        float len = length(raw);
+        float3 n = len > 1.0e-4 ? raw / len : float3(0.0, 1.0, 0.0);
+        // A world normal into local space: the inverse transpose of world_to_local, i.e. n * local_to_world.
+        n = normalize(mul(n, (float3x3)local_to_world)) * normal_sign;
+        vb.Store3(base_addr + vb_nrm_offset, asuint(n));
+    }
+}

@@ -1,0 +1,149 @@
+// tinyNeDO for Unity: the broadphase's prefix sums, overflow check and dispatch arguments.
+// A line-for-line port of SUPPORT_WGSL in broadphase.js (Apache-2.0); see TinyNedoNet.compute for the
+// porting rules. The kernels that build the hash grid and find the pairs are in TinyNedoPhysics.compute.
+// `args` is a typed buffer: Unity's indirect-argument buffers cannot be structured on every API.
+
+#pragma kernel scan_blocks
+#pragma kernel scan_add
+#pragma kernel bp_check
+#pragma kernel build_indirect
+
+#define SCAN_BLOCK 1024u
+// Words of state after each table's 2 * tableSize bucket words (broadphase.js, physics_grad.wgsl BP_*).
+#define S_H 0u
+#define S_KEPT 1u
+#define S_MAX_TOTAL 4u
+#define S_OVERFLOWS 5u
+#define S_BROADPHASES 6u
+#define S_MAX_H 7u
+#define S_H_CAPPED 8u
+#define S_HLIM 2u
+
+struct ScanParams { uint n; uint src; uint dst; uint _p; };
+StructuredBuffer<ScanParams> sp_buf;
+#define sp sp_buf[0]
+RWStructuredBuffer<uint> data;
+RWStructuredBuffer<uint> block_sums;
+
+groupshared uint wsum[256];
+
+// Exclusive prefix sum of data[src, src + n) into data[dst, dst + n), in two passes: each block of
+// 1024 entries (4 per thread), then each block's offset from the earlier blocks' sums.
+[numthreads(256, 1, 1)]
+void scan_blocks(uint3 wid : SV_GroupID, uint li : SV_GroupIndex) {
+    uint base = wid.x * SCAN_BLOCK + li * 4u;
+    uint4 v = uint4(0u, 0u, 0u, 0u);
+    [unroll] for (uint k = 0u; k < 4u; k++) {
+        if (base + k < sp.n) { v[k] = data[sp.src + base + k]; }
+    }
+    uint t = v.x + v.y + v.z + v.w;
+    wsum[li] = t;
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (uint o = 1u; o < 256u; o = o << 1u) {
+        uint x = 0u;
+        if (li >= o) { x = wsum[li - o]; }
+        GroupMemoryBarrierWithGroupSync();
+        wsum[li] += x;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint run = wsum[li] - t;
+    [unroll] for (uint k2 = 0u; k2 < 4u; k2++) {
+        if (base + k2 < sp.n) { data[sp.dst + base + k2] = run; }
+        run += v[k2];
+    }
+    if (li == 255u) { block_sums[wid.x] = wsum[255]; }
+}
+
+[numthreads(256, 1, 1)]
+void scan_add(uint3 wid : SV_GroupID, uint li : SV_GroupIndex) {
+    uint acc = 0u;
+    [loop] for (uint j = li; j < wid.x; j += 256u) { acc += block_sums[j]; }
+    wsum[li] = acc;
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (uint o = 128u; o > 0u; o = o >> 1u) {
+        if (li < o) { wsum[li] += wsum[li + o]; }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint off = wsum[0];
+    uint base = wid.x * SCAN_BLOCK + li * 4u;
+    [unroll] for (uint k = 0u; k < 4u; k++) {
+        if (base + k < sp.n) { data[sp.dst + base + k] += off; }
+    }
+}
+
+// has_ee: 0 until the EE structures exist (ee_table is then a placeholder that is never read).
+// grad_base: grad_all's workgroups before its contact ones (the vertex and elastic passes').
+struct CheckParams { uint vt_cap; uint ee_cap; uint num_verts; uint num_edges; uint state; uint has_ee; uint grad_base; uint _p2; };
+StructuredBuffer<CheckParams> cp_buf;
+#define cp cp_buf[0]
+RWStructuredBuffer<uint> pair_counts;
+RWStructuredBuffer<uint> vt_table;
+RWStructuredBuffer<uint> ee_table;
+// bp_check: the rebuild's dispatches (VT scan, scan add, rebuild; then EE). build_indirect: the VT
+// (offset 0) and EE (offset 16) pair dispatches, grad_all (32) and dat_truncate_all (48).
+RWBuffer<uint> args;
+
+void set_args(uint i, uint x) {
+    args[4u * i] = x;
+    args[4u * i + 1u] = 1u;
+    args[4u * i + 2u] = 1u;
+    args[4u * i + 3u] = 0u;
+}
+
+// After both queries: statistics, and the rebuild's dispatch sizes (0 unless the pairs overflowed).
+[numthreads(1, 1, 1)]
+void bp_check(uint3 gid : SV_DispatchThreadID) {
+    uint s = cp.state;
+    if (vt_table[s + 3u] != 0u) {
+        vt_table[s + 3u] = 0u;
+        vt_table[s + S_MAX_TOTAL] = max(vt_table[s + S_MAX_TOTAL], pair_counts[0]);
+        vt_table[s + S_BROADPHASES] += 1u;
+        vt_table[s + S_MAX_H] = max(vt_table[s + S_MAX_H], vt_table[s + S_H]);
+        if (vt_table[s + S_H] > vt_table[s + S_HLIM]) { vt_table[s + S_H_CAPPED] += 1u; }
+    }
+    if (cp.has_ee != 0u && ee_table[s + 3u] != 0u) {
+        ee_table[s + 3u] = 0u;
+        ee_table[s + S_MAX_TOTAL] = max(ee_table[s + S_MAX_TOTAL], pair_counts[1]);
+        ee_table[s + S_BROADPHASES] += 1u;
+        ee_table[s + S_MAX_H] = max(ee_table[s + S_MAX_H], ee_table[s + S_H]);
+        if (ee_table[s + S_H] > ee_table[s + S_HLIM]) { ee_table[s + S_H_CAPPED] += 1u; }
+    }
+    uint vb = 0u;
+    uint vq = 0u;
+    if (pair_counts[0] > cp.vt_cap) {
+        vt_table[s + S_OVERFLOWS] += 1u;
+        vt_table[s + S_KEPT] = 0u;
+        vb = (cp.num_verts + SCAN_BLOCK - 1u) / SCAN_BLOCK;
+        vq = (cp.num_verts + 63u) / 64u;
+    }
+    set_args(0u, vb);
+    set_args(1u, vb);
+    set_args(2u, vq);
+    uint eb = 0u;
+    uint eq = 0u;
+    if (cp.has_ee != 0u && pair_counts[1] > cp.ee_cap) {
+        ee_table[s + S_OVERFLOWS] += 1u;
+        ee_table[s + S_KEPT] = 0u;
+        eb = (cp.num_edges + SCAN_BLOCK - 1u) / SCAN_BLOCK;
+        eq = (cp.num_edges + 63u) / 64u;
+    }
+    set_args(3u, eb);
+    set_args(4u, eb);
+    set_args(5u, eq);
+}
+
+// The pair counts the contact and Planar-DAT passes see: the total, or after a rebuild the pairs it kept.
+[numthreads(1, 1, 1)]
+void build_indirect(uint3 gid : SV_DispatchThreadID) {
+    uint s = cp.state;
+    uint vt = pair_counts[0];
+    if (vt > cp.vt_cap) { vt = vt_table[s + S_KEPT]; }
+    uint ee = pair_counts[1];
+    if (cp.has_ee == 0u) { ee = 0u; } else if (ee > cp.ee_cap) { ee = ee_table[s + S_KEPT]; }
+    pair_counts[0] = vt;
+    pair_counts[1] = ee;
+    set_args(0u, (vt + 63u) / 64u);
+    set_args(1u, (ee + 63u) / 64u);
+    set_args(2u, cp.grad_base + (vt + 63u) / 64u + (ee + 63u) / 64u);
+    set_args(3u, (vt + 63u) / 64u + (ee + 63u) / 64u);
+}

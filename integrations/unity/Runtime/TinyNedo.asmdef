@@ -1,0 +1,10 @@
+{
+    "name": "TinyNedo",
+    "rootNamespace": "TinyNedo",
+    "references": [],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "autoReferenced": true,
+    "noEngineReferences": false
+}

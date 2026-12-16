@@ -1,0 +1,661 @@
+// tinyNeDO for Unity: the network's V-cycle, FP32: levels 1 and 2 (shaders/tiny_nedo_v2.wgsl) and the
+// v3 super-cluster level (shaders/tiny_nedo_v3_super.wgsl), both Apache-2.0.
+//
+// The arithmetic is the WGSL's: the same weights, functions and constants, and every sum is taken in
+// the same order (each output channel accumulates its inputs from k = 0 upwards; LayerNorm means and
+// variances add the 32 channels in order; the global pool adds a workgroup's 64 vertices in order and
+// rounds once per workgroup). So the conformance suite (conformance/README.md) holds this port to the
+// same goldens as the web engine.
+//
+// What differs is the thread layout, for speed (measured on Direct3D 12, see README.md):
+//   - The WGSL gives each vertex (cluster, super-cluster) one thread, which works through about
+//     6,000 multiply-adds alone. Here a vertex gets LANES = 16 threads, each owning W / LANES = 2
+//     channels (and 4 of the 64 hidden units); activations a vertex's lanes share go through group
+//     memory. The global pool, which needs the WGSL's 64-vertex workgroups for its partial sums,
+//     moves out of nedo_update into its own small pass, nedo_pool.
+//   - Five passes are folded into their neighbours: nedo_restrict into nedo_encode and
+//     super_restrict into nedo_coarse1 (fixed-point atomic adds, so order does not matter);
+//     super_clear into nedo_reduce; super_prolong into nedo_coarse2 and nedo_prolong into
+//     nedo_update (each adds the coarser level's message where it reads the value, which is the
+//     same single float addition the WGSL stores).
+//
+// Porting rules used in every TinyNedo*.compute file:
+//   - each WGSL binding is a global of the same name; a uniform struct is a one-element structured
+//     buffer `<name>_buf` with `#define <name> <name>_buf[0]`;
+//   - `atomicStore` / `atomicLoad` are plain stores and loads (WGSL's are relaxed), `atomicAdd` etc.
+//     are Interlocked*;
+//   - `select(a, b, c)` is `c ? b : a`; WGSL's `mix` is written out (HLSL's lerp rounds differently).
+
+#pragma kernel nedo_reduce
+#pragma kernel nedo_encode
+#pragma kernel nedo_coarse1
+#pragma kernel super_hop1
+#pragma kernel super_hop2
+#pragma kernel nedo_coarse2
+#pragma kernel nedo_update
+#pragma kernel nedo_pool
+#pragma kernel nedo_finish
+
+#define W 32u
+#define HIDDEN 64u
+#define WG_SIZE 64u
+#define NORM_EPS 1.0e-5
+#define TINY_F32 1.17549435e-38
+#define MIN_LOG_SCALE (-11.5)
+#define MAX_LOG_SCALE 0.5
+#define POOL_SCALE 4096.0
+
+// Channel-parallel layout: LANES threads per vertex (cluster, super-cluster), V_ITEMS vertices per
+// workgroup (numthreads 256) and C_ITEMS clusters or super-clusters (numthreads 64), so that even
+// small meshes spread over many SMs. Rows in group memory are padded by one float (GA, GB) so the
+// two items a 32-wide warp holds read different banks.
+#define LANES 16u
+#define CPL 2u          // W / LANES channels per lane
+#define HPL 4u          // HIDDEN / LANES hidden units per lane
+#define V_ITEMS 16u     // numthreads 256
+#define C_ITEMS 4u      // numthreads 64
+#define GA 33u          // W + 1
+#define GB 65u          // HIDDEN + 1
+
+// Packed weight offsets (0..9159 identical to v1, 9160..11271 = 2-hop V-cycle)
+#define OFF_W1     0u
+#define OFF_B1     384u
+#define OFF_W2     416u
+#define OFF_B2     1440u
+#define OFF_GAMMA1 1472u
+#define OFF_BETA1  1504u
+#define OFF_PROJ_W 1536u
+#define OFF_PROJ_B 2560u
+#define OFF_W3     2592u
+#define OFF_B3     4640u
+#define OFF_W4     4704u
+#define OFF_B4     6752u
+#define OFF_D1_W   6784u
+#define OFF_D1_B   7808u
+#define OFF_D2_W   7840u
+#define OFF_D2_B   7968u
+#define OFF_S1_W   7972u
+#define OFF_S1_B   8996u
+#define OFF_S2_W   9028u
+#define OFF_S2_B   9156u
+#define OFF_WC1_W  9160u
+#define OFF_WC1_B  10184u
+#define OFF_WC2_W  10216u
+#define OFF_WC2_B  11240u
+
+// v3 super level (tiny_nedo_v3_super.wgsl): weights 11272..13383
+#define OFF_WS1_W  11272u
+#define OFF_WS2_W  12328u
+
+struct NedoUniforms {
+    uint num_verts;
+    uint num_reduce_parts;
+    uint num_clusters;
+    uint num_supers;      // 0 without the v3 super level (the WGSL's _pad0)
+};
+
+// Uniforms, the weights (FP32; FP16 files are widened on upload) and the levels' graphs
+StructuredBuffer<NedoUniforms> u_nedo_buf;
+#define u_nedo u_nedo_buf[0]
+StructuredBuffer<float> weights;
+StructuredBuffer<uint> csr_row_ptr;
+StructuredBuffer<uint> csr_neighbors;
+StructuredBuffer<uint> cluster_id;          // [N]
+StructuredBuffer<float> cluster_inv_size;   // [C]
+StructuredBuffer<uint> coarse_row_ptr;      // [C + 1]
+StructuredBuffer<uint> coarse_neighbors;    // [c_nnz]
+StructuredBuffer<uint> super_id;            // [C] -> super index in [0, S)
+StructuredBuffer<float> super_inv_size;     // [S]
+StructuredBuffer<uint> super_row_ptr;       // [S + 1]
+StructuredBuffer<uint> super_neighbors;
+
+// The simulation's gradient and the optimizer's history
+StructuredBuffer<float4> grad_in;
+RWStructuredBuffer<uint> grad_acc;          // [N * 8] the scatter sum, read by nedo_reduce
+RWStructuredBuffer<float4> raw_grad;
+StructuredBuffer<float4> last_grad;
+StructuredBuffer<float4> last_update;
+RWStructuredBuffer<float4> log_scale;
+RWStructuredBuffer<float4> update_out;
+
+// Per-iteration scratch and the coarse levels' scratch
+RWStructuredBuffer<float4> reduce_stats;
+RWStructuredBuffer<float> h0_buf;
+RWStructuredBuffer<float> v_buf;
+RWStructuredBuffer<float4> dir_buf;
+RWStructuredBuffer<int> pool_acc;           // [32]
+RWStructuredBuffer<int> coarse_acc;         // [C * 32]
+RWStructuredBuffer<float> coarse_h;         // [C * 32]
+RWStructuredBuffer<float> coarse_out;       // [C * 32]
+RWStructuredBuffer<int> super_acc;          // [S * 32]
+RWStructuredBuffer<float> super_h;          // [S * 32]
+RWStructuredBuffer<float> super_out;        // [S * 32]
+
+#include "TinyNedoGradFix.hlsl"
+
+float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
+float soft_clip(float x) { return 10.0 * safe_tanh(x * 0.1); }
+float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
+
+float approx_erf(float x) {
+    float s = x >= 0.0 ? 1.0 : -1.0;
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return s * (1.0 - poly * exp(-ax * ax));
+}
+float gelu(float x) { return 0.5 * x * (1.0 + approx_erf(x * 0.7071067811865476)); }
+
+// STAGE 1: nedo_reduce
+groupshared float wg_peak[64];
+groupshared float wg_sq[64];
+groupshared float wg_free[64];
+
+[numthreads(64, 1, 1)]
+void nedo_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint i = gid.x;
+    uint tid = lid.x;
+
+    if (wid.x == 0u && tid < W) {
+        pool_acc[tid] = 0;
+    }
+    // Zero coarse_acc across threads (C * 32 entries)
+    uint c_total = u_nedo.num_clusters * W;
+    uint stride = max(u_nedo.num_reduce_parts * WG_SIZE, WG_SIZE);
+    [loop] for (uint ci = i; ci < c_total; ci += stride) {
+        coarse_acc[ci] = 0;
+    }
+    // super_clear (tiny_nedo_v3_super.wgsl), folded in: super_acc is next written by nedo_coarse1.
+    uint s_total = u_nedo.num_supers * W;
+    [loop] for (uint si = i; si < s_total; si += stride) {
+        super_acc[si] = 0;
+    }
+
+    float3 g = float3(0.0, 0.0, 0.0);
+    float is_free = 0.0;
+    if (i < u_nedo.num_verts) {
+        // grad_resolve (physics_grad.wgsl), folded in: the same arithmetic on this vertex.
+        float4 g4 = grad_take_resolved(i, grad_in[i]);
+        if (g4.w < 0.5) {
+            g = g4.xyz;
+            is_free = 1.0;
+        }
+        raw_grad[i] = float4(g, g4.w);
+    }
+
+    float3 ag = abs(g);
+    wg_peak[tid] = max(ag.x, max(ag.y, ag.z));
+    wg_free[tid] = is_free;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            wg_peak[tid] = max(wg_peak[tid], wg_peak[tid + s]);
+            wg_free[tid] += wg_free[tid + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float block_peak = wg_peak[0];
+    float inv_p = block_peak > 0.0 ? 1.0 / block_peak : 1.0;
+    float3 gs = g * inv_p;
+    wg_sq[tid] = dot(gs, gs);
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint s2 = 32u; s2 > 0u; s2 >>= 1u) {
+        if (tid < s2) { wg_sq[tid] += wg_sq[tid + s2]; }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (tid == 0u) {
+        reduce_stats[wid.x] = float4(block_peak, wg_sq[0], wg_free[0], 0.0);
+    }
+}
+
+// acc[j] += sum over k < kn, in order, of src[srcbase + k] * warr[wofs + k * stride + lane + j * LANES]
+// for j < n: a lane's outputs (channels lane, lane + 16, ...) side by side, each summed from k = 0 up.
+#define MATVEC(acc, n, src, srcbase, kn, warr, wofs, stride) \
+    [unroll] for (uint mk = 0u; mk < (kn); mk++) { \
+        float mv = src[(srcbase) + mk]; \
+        [unroll] for (uint mj = 0u; mj < (n); mj++) { acc[mj] += mv * warr[(wofs) + mk * (stride) + lane + mj * LANES]; } \
+    }
+
+// Activations shared by one item's lanes: [V_ITEMS][GA] and [V_ITEMS][GB].
+groupshared float gs_a[528];
+groupshared float gs_b[1040];
+
+// STAGE 2: nedo_encode (+ nedo_restrict). Stage-1 weights (6 KB) in group memory, as the WGSL.
+groupshared float wg_stage1_w[1536];
+groupshared float wg_rms;
+
+[numthreads(256, 1, 1)]
+void nedo_encode(uint3 lid3 : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint tid = lid3.x;
+    uint item = tid / LANES;
+    uint lane = tid % LANES;
+    uint i = wid.x * V_ITEMS + item;
+    uint ab = item * GA;
+
+    [loop] for (uint idx = tid; idx < 1536u; idx += 256u) {
+        wg_stage1_w[idx] = weights[idx];
+    }
+
+    if (tid == 0u) {
+        float g_peak = 0.0;
+        float total_free = 0.0;
+        [loop] for (uint p = 0u; p < u_nedo.num_reduce_parts; p++) {
+            float4 st = reduce_stats[p];
+            g_peak = max(g_peak, st.x);
+            total_free += st.z;
+        }
+        float inv_gp = g_peak > 0.0 ? 1.0 / g_peak : 1.0;
+        float sq_sum = 0.0;
+        [loop] for (uint p2 = 0u; p2 < u_nedo.num_reduce_parts; p2++) {
+            float4 st = reduce_stats[p2];
+            float r = st.x * inv_gp;
+            sq_sum += st.y * (r * r);
+        }
+        float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
+        wg_rms = max(g_peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    bool is_active = i < u_nedo.num_verts;
+    // h1 = silu(W1 f + b1)
+    if (is_active) {
+        float inv_rms = 1.0 / wg_rms;
+        float4 rg = raw_grad[i];
+        bool is_free = rg.w < 0.5;
+        float3 lg = is_free ? last_grad[i].xyz : float3(0.0, 0.0, 0.0);
+        float3 lu = is_free ? last_update[i].xyz : float3(0.0, 0.0, 0.0);
+        float3 inv_scale = 1.0 / max(exp(log_scale[0].xyz), float3(TINY_F32, TINY_F32, TINY_F32));
+        float f[9];
+        f[0] = soft_clip(rg.x * inv_rms); f[1] = soft_clip(rg.y * inv_rms); f[2] = soft_clip(rg.z * inv_rms);
+        f[3] = soft_clip(lg.x * inv_rms); f[4] = soft_clip(lg.y * inv_rms); f[5] = soft_clip(lg.z * inv_rms);
+        f[6] = soft_clip(lu.x * inv_scale.x); f[7] = soft_clip(lu.y * inv_scale.y); f[8] = soft_clip(lu.z * inv_scale.z);
+        [unroll] for (uint j = 0u; j < CPL; j++) {
+            uint o = lane + j * LANES;
+            float acc = wg_stage1_w[OFF_B1 + o];
+            [unroll] for (uint k = 0u; k < 9u; k++) { acc += f[k] * wg_stage1_w[OFF_W1 + k * W + o]; }
+            gs_a[ab + o] = silu(acc);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // h0 = W2 h1 + b2
+    float h0v[CPL];
+    [unroll] for (uint j0 = 0u; j0 < CPL; j0++) { h0v[j0] = 0.0; }
+    if (is_active) {
+        [unroll] for (uint j = 0u; j < CPL; j++) { h0v[j] = wg_stage1_w[OFF_B2 + lane + j * LANES]; }
+        MATVEC(h0v, CPL, gs_a, ab, W, wg_stage1_w, OFF_W2, W)
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (is_active) {
+        [unroll] for (uint j = 0u; j < CPL; j++) { gs_a[ab + lane + j * LANES] = h0v[j]; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!is_active) { return; }
+    float mean = 0.0;
+    [unroll] for (uint o = 0u; o < W; o++) { mean += gs_a[ab + o]; }
+    mean *= (1.0 / 32.0);
+    float var_sum = 0.0;
+    [unroll] for (uint o3 = 0u; o3 < W; o3++) { float d = gs_a[ab + o3] - mean; var_sum += d * d; }
+    float inv_std = rsqrt(var_sum * (1.0 / 32.0) + NORM_EPS);
+
+    uint base = i * W;
+    uint c_base = cluster_id[i] * W;
+    [unroll] for (uint j4 = 0u; j4 < CPL; j4++) {
+        uint o4 = lane + j4 * LANES;
+        float val = h0v[j4];
+        float vv = (val - mean) * inv_std * wg_stage1_w[OFF_GAMMA1 + o4] + wg_stage1_w[OFF_BETA1 + o4];
+        h0_buf[base + o4] = val;
+        v_buf[base + o4] = vv;
+        // nedo_restrict: fine -> coarse cluster pooling
+        InterlockedAdd(coarse_acc[c_base + o4], (int)round(vv * POOL_SCALE));
+    }
+}
+
+// STAGE 2c: nedo_coarse1 (+ super_restrict): coarse hop 1 + SiLU
+[numthreads(64, 1, 1)]
+void nedo_coarse1(uint3 lid3 : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint tid = lid3.x;
+    uint item = tid / LANES;
+    uint lane = tid % LANES;
+    uint c = wid.x * C_ITEMS + item;
+    uint ab = item * GA;
+    bool is_active = c < u_nedo.num_clusters;
+
+    if (is_active) {
+        uint start = coarse_row_ptr[c];
+        uint end_ = coarse_row_ptr[c + 1u];
+        float inv_deg = 1.0 / (float)max(end_ - start, 1u);
+        float cm[CPL];
+        [unroll] for (uint j = 0u; j < CPL; j++) { cm[j] = 0.0; }
+        [loop] for (uint e = start; e < end_; e++) {
+            uint nb = coarse_neighbors[e];
+            float nb_scale = cluster_inv_size[nb] / POOL_SCALE;
+            uint nb_base = nb * W;
+            [unroll] for (uint j2 = 0u; j2 < CPL; j2++) {
+                cm[j2] += (float)coarse_acc[nb_base + lane + j2 * LANES] * nb_scale;
+            }
+        }
+        [unroll] for (uint j3 = 0u; j3 < CPL; j3++) { gs_a[ab + lane + j3 * LANES] = cm[j3] * inv_deg; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!is_active) { return; }
+
+    uint out_base = c * W;
+    uint sb = u_nedo.num_supers > 0u ? super_id[c] * W : 0u;
+    float acc[CPL];
+    [unroll] for (uint j5 = 0u; j5 < CPL; j5++) { acc[j5] = weights[OFF_WC1_B + lane + j5 * LANES]; }
+    MATVEC(acc, CPL, gs_a, ab, W, weights, OFF_WC1_W, W)
+    [unroll] for (uint j4 = 0u; j4 < CPL; j4++) {
+        uint o4 = lane + j4 * LANES;
+        float h = silu(acc[j4]);
+        coarse_h[out_base + o4] = h;
+        // super_restrict: coarse -> super-cluster pooling
+        if (u_nedo.num_supers > 0u) {
+            InterlockedAdd(super_acc[sb + o4], (int)round(h * POOL_SCALE));
+        }
+    }
+}
+
+// v3 super level, hop 1 + SiLU
+[numthreads(64, 1, 1)]
+void super_hop1(uint3 lid3 : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint tid = lid3.x;
+    uint item = tid / LANES;
+    uint lane = tid % LANES;
+    uint s = wid.x * C_ITEMS + item;
+    uint ab = item * GA;
+    bool is_active = s < u_nedo.num_supers;
+
+    if (is_active) {
+        uint st = super_row_ptr[s];
+        uint en = super_row_ptr[s + 1u];
+        float inv_d = 1.0 / (float)max(en - st, 1u);
+        float sm[CPL];
+        [unroll] for (uint j = 0u; j < CPL; j++) { sm[j] = 0.0; }
+        [loop] for (uint e = st; e < en; e++) {
+            uint nb = super_neighbors[e];
+            float sc = super_inv_size[nb] / POOL_SCALE;
+            uint nbb = nb * W;
+            [unroll] for (uint j2 = 0u; j2 < CPL; j2++) {
+                sm[j2] += (float)super_acc[nbb + lane + j2 * LANES] * sc;
+            }
+        }
+        [unroll] for (uint j3 = 0u; j3 < CPL; j3++) { gs_a[ab + lane + j3 * LANES] = sm[j3] * inv_d; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!is_active) { return; }
+
+    uint ob = s * W;
+    float acc[CPL];
+    [unroll] for (uint j5 = 0u; j5 < CPL; j5++) { acc[j5] = weights[OFF_WS1_W + 1024u + lane + j5 * LANES]; }
+    MATVEC(acc, CPL, gs_a, ab, W, weights, OFF_WS1_W, W)
+    [unroll] for (uint j4 = 0u; j4 < CPL; j4++) { super_h[ob + lane + j4 * LANES] = silu(acc[j4]); }
+}
+
+// v3 super level, hop 2, linear
+[numthreads(64, 1, 1)]
+void super_hop2(uint3 lid3 : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint tid = lid3.x;
+    uint item = tid / LANES;
+    uint lane = tid % LANES;
+    uint s = wid.x * C_ITEMS + item;
+    uint ab = item * GA;
+    bool is_active = s < u_nedo.num_supers;
+
+    if (is_active) {
+        uint st = super_row_ptr[s];
+        uint en = super_row_ptr[s + 1u];
+        float inv_d = 1.0 / (float)max(en - st, 1u);
+        float sm[CPL];
+        [unroll] for (uint j = 0u; j < CPL; j++) { sm[j] = 0.0; }
+        [loop] for (uint e = st; e < en; e++) {
+            uint nbb = super_neighbors[e] * W;
+            [unroll] for (uint j2 = 0u; j2 < CPL; j2++) { sm[j2] += super_h[nbb + lane + j2 * LANES]; }
+        }
+        [unroll] for (uint j3 = 0u; j3 < CPL; j3++) { gs_a[ab + lane + j3 * LANES] = sm[j3] * inv_d; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!is_active) { return; }
+
+    uint ob = s * W;
+    float acc[CPL];
+    [unroll] for (uint j5 = 0u; j5 < CPL; j5++) { acc[j5] = weights[OFF_WS2_W + 1024u + lane + j5 * LANES]; }
+    MATVEC(acc, CPL, gs_a, ab, W, weights, OFF_WS2_W, W)
+    [unroll] for (uint j4 = 0u; j4 < CPL; j4++) { super_out[ob + lane + j4 * LANES] = acc[j4]; }
+}
+
+// STAGE 2d: nedo_coarse2 (+ super_prolong): coarse hop 2, linear. A neighbour's coarse_h is read
+// with its super-cluster's message added, the sum super_prolong stores in the WGSL.
+[numthreads(64, 1, 1)]
+void nedo_coarse2(uint3 lid3 : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint tid = lid3.x;
+    uint item = tid / LANES;
+    uint lane = tid % LANES;
+    uint c = wid.x * C_ITEMS + item;
+    uint ab = item * GA;
+    bool is_active = c < u_nedo.num_clusters;
+    bool has_super = u_nedo.num_supers > 0u;
+
+    if (is_active) {
+        uint start = coarse_row_ptr[c];
+        uint end_ = coarse_row_ptr[c + 1u];
+        float inv_deg = 1.0 / (float)max(end_ - start, 1u);
+        float cm[CPL];
+        [unroll] for (uint j = 0u; j < CPL; j++) { cm[j] = 0.0; }
+        [loop] for (uint e = start; e < end_; e++) {
+            uint nb = coarse_neighbors[e];
+            uint nb_base = nb * W;
+            uint sb = has_super ? super_id[nb] * W : 0u;
+            [unroll] for (uint j2 = 0u; j2 < CPL; j2++) {
+                uint o2 = lane + j2 * LANES;
+                float ch = coarse_h[nb_base + o2];
+                if (has_super) { ch = ch + super_out[sb + o2]; }
+                cm[j2] += ch;
+            }
+        }
+        [unroll] for (uint j3 = 0u; j3 < CPL; j3++) { gs_a[ab + lane + j3 * LANES] = cm[j3] * inv_deg; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!is_active) { return; }
+
+    uint out_base = c * W;
+    float acc[CPL];
+    [unroll] for (uint j5 = 0u; j5 < CPL; j5++) { acc[j5] = weights[OFF_WC2_B + lane + j5 * LANES]; }
+    MATVEC(acc, CPL, gs_a, ab, W, weights, OFF_WC2_W, W)
+    [unroll] for (uint j4 = 0u; j4 < CPL; j4++) { coarse_out[out_base + lane + j4 * LANES] = acc[j4]; }
+}
+
+// STAGE 3: nedo_update (+ nedo_prolong: h0 is read with its cluster's coarse message added)
+[numthreads(256, 1, 1)]
+void nedo_update(uint3 lid3 : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint tid = lid3.x;
+    uint item = tid / LANES;
+    uint lane = tid % LANES;
+    uint i = wid.x * V_ITEMS + item;
+    uint ab = item * GA;
+    uint bb = item * GB;
+    bool is_active = i < u_nedo.num_verts;
+
+    // m: the mean of the neighbours' v
+    if (is_active) {
+        uint start = csr_row_ptr[i];
+        uint end_ = csr_row_ptr[i + 1u];
+        float inv_deg = 1.0 / (float)max(end_ - start, 1u);
+        float m[CPL];
+        [unroll] for (uint j = 0u; j < CPL; j++) { m[j] = 0.0; }
+        [loop] for (uint e = start; e < end_; e++) {
+            uint nb_base = csr_neighbors[e] * W;
+            [unroll] for (uint j2 = 0u; j2 < CPL; j2++) { m[j2] += v_buf[nb_base + lane + j2 * LANES]; }
+        }
+        [unroll] for (uint j3 = 0u; j3 < CPL; j3++) { gs_a[ab + lane + j3 * LANES] = m[j3] * inv_deg; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // r = h0 + proj(m) + proj_b
+    float r[CPL];
+    [unroll] for (uint jr = 0u; jr < CPL; jr++) { r[jr] = 0.0; }
+    if (is_active) {
+        uint base = i * W;
+        uint cb = cluster_id[i] * W;
+        [unroll] for (uint j = 0u; j < CPL; j++) {
+            uint o = lane + j * LANES;
+            float h0v = h0_buf[base + o] + coarse_out[cb + o];
+            r[j] = h0v + weights[OFF_PROJ_B + o];
+        }
+        MATVEC(r, CPL, gs_a, ab, W, weights, OFF_PROJ_W, W)
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (is_active) {
+        [unroll] for (uint j = 0u; j < CPL; j++) { gs_a[ab + lane + j * LANES] = r[j]; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // LayerNorm of r
+    float r_mean = 0.0;
+    float r_inv_std = 0.0;
+    if (is_active) {
+        [unroll] for (uint o = 0u; o < W; o++) { r_mean += gs_a[ab + o]; }
+        r_mean *= (1.0 / 32.0);
+        float r_var = 0.0;
+        [unroll] for (uint o1 = 0u; o1 < W; o1++) { float d = gs_a[ab + o1] - r_mean; r_var += d * d; }
+        r_inv_std = rsqrt(r_var * (1.0 / 32.0) + NORM_EPS);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (is_active) {
+        [unroll] for (uint j = 0u; j < CPL; j++) { gs_a[ab + lane + j * LANES] = (r[j] - r_mean) * r_inv_std; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // mid = gelu(W3 r_ln + b3)
+    if (is_active) {
+        float mid[HPL];
+        [unroll] for (uint j = 0u; j < HPL; j++) { mid[j] = weights[OFF_B3 + lane + j * LANES]; }
+        MATVEC(mid, HPL, gs_a, ab, W, weights, OFF_W3, HIDDEN)
+        [unroll] for (uint j3 = 0u; j3 < HPL; j3++) { gs_b[bb + lane + j3 * LANES] = gelu(mid[j3]); }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // h_out = r + W4 mid + b4
+    float h[CPL];
+    [unroll] for (uint jh = 0u; jh < CPL; jh++) { h[jh] = 0.0; }
+    if (is_active) {
+        [unroll] for (uint j = 0u; j < CPL; j++) { h[j] = r[j] + weights[OFF_B4 + lane + j * LANES]; }
+        MATVEC(h, CPL, gs_b, bb, HIDDEN, weights, OFF_W4, W)
+        [unroll] for (uint j4 = 0u; j4 < CPL; j4++) { gs_a[ab + lane + j4 * LANES] = h[j4]; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // LayerNorm of h_out
+    float h_mean = 0.0;
+    float h_inv_std = 0.0;
+    if (is_active) {
+        [unroll] for (uint o5 = 0u; o5 < W; o5++) { h_mean += gs_a[ab + o5]; }
+        h_mean *= (1.0 / 32.0);
+        float h_var = 0.0;
+        [unroll] for (uint o6 = 0u; o6 < W; o6++) { float d = gs_a[ab + o6] - h_mean; h_var += d * d; }
+        h_inv_std = rsqrt(h_var * (1.0 / 32.0) + NORM_EPS);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // h_ln, also kept in h0_buf for nedo_pool (each lane overwrites only the channels it read)
+    if (is_active) {
+        [unroll] for (uint j6 = 0u; j6 < CPL; j6++) {
+            uint o6 = lane + j6 * LANES;
+            float hl = (h[j6] - h_mean) * h_inv_std;
+            gs_a[ab + o6] = hl;
+            h0_buf[i * W + o6] = hl;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // dh = silu(D1 h_ln + b)
+    if (is_active) {
+        float dh[CPL];
+        [unroll] for (uint j = 0u; j < CPL; j++) { dh[j] = weights[OFF_D1_B + lane + j * LANES]; }
+        MATVEC(dh, CPL, gs_a, ab, W, weights, OFF_D1_W, W)
+        [unroll] for (uint j7 = 0u; j7 < CPL; j7++) { gs_b[bb + lane + j7 * LANES] = silu(dh[j7]); }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (is_active && lane == 0u) {
+        float3 d3 = float3(weights[OFF_D2_B], weights[OFF_D2_B + 1u], weights[OFF_D2_B + 2u]);
+        [unroll] for (uint k2 = 0u; k2 < W; k2++) {
+            float v = gs_b[bb + k2];
+            uint row = OFF_D2_W + k2 * 4u;
+            d3.x += v * weights[row];
+            d3.y += v * weights[row + 1u];
+            d3.z += v * weights[row + 2u];
+        }
+        dir_buf[i] = float4(safe_tanh(d3.x), safe_tanh(d3.y), safe_tanh(d3.z), 1.0);
+    }
+}
+
+// The global pool, which the WGSL takes at the end of nedo_update: for each block of 64 vertices (the
+// WGSL's workgroup), one thread per channel adds the block's h_ln in vertex order, an inactive vertex
+// adding 0.0, and rounds once. nedo_update leaves h_ln in h0_buf, which nothing reads after it.
+[numthreads(32, 1, 1)]
+void nedo_pool(uint3 lid3 : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint c = lid3.x;
+    uint first = wid.x * WG_SIZE;
+    float sum = 0.0;
+    [unroll] for (uint t = 0u; t < WG_SIZE; t++) {
+        uint i = first + t;
+        sum += i < u_nedo.num_verts ? h0_buf[i * W + c] : 0.0;
+    }
+    InterlockedAdd(pool_acc[c], (int)round(sum * POOL_SCALE));
+}
+
+// STAGE 4: nedo_finish. The step-scale controller (32 -> 32 -> 3) runs on 32 threads of each
+// workgroup instead of one; each output still sums its inputs in order.
+groupshared float wg_pooled[32];
+groupshared float wg_sh[32];
+groupshared float3 wg_next_scale;
+
+[numthreads(64, 1, 1)]
+void nedo_finish(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint tid = lid.x;
+    uint i = gid.x;
+
+    if (tid < W) {
+        float inv_n = 1.0 / (POOL_SCALE * (float)max(u_nedo.num_verts, 1u));
+        wg_pooled[tid] = (float)pool_acc[tid] * inv_n;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < W) {
+        float acc = weights[OFF_S1_B + tid];
+        [unroll] for (uint k = 0u; k < W; k++) { acc += wg_pooled[k] * weights[OFF_S1_W + k * W + tid]; }
+        wg_sh[tid] = silu(acc);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u) {
+        float3 z = float3(weights[OFF_S2_B], weights[OFF_S2_B + 1u], weights[OFF_S2_B + 2u]);
+        [unroll] for (uint k2 = 0u; k2 < W; k2++) {
+            float v = wg_sh[k2];
+            uint row = OFF_S2_W + k2 * 4u;
+            z.x += v * weights[row];
+            z.y += v * weights[row + 1u];
+            z.z += v * weights[row + 2u];
+        }
+        float3 ctrl = float3(
+            2.0 * safe_tanh(z.x * 0.5) - 1.0,
+            2.0 * safe_tanh(z.y * 0.5) - 1.0,
+            2.0 * safe_tanh(z.z * 0.5) - 1.0);
+        float3 next_ls = clamp(log_scale[0].xyz + ctrl, float3(MIN_LOG_SCALE, MIN_LOG_SCALE, MIN_LOG_SCALE),
+                               float3(MAX_LOG_SCALE, MAX_LOG_SCALE, MAX_LOG_SCALE));
+        if (wid.x == 0u) {
+            log_scale[1] = float4(next_ls, 0.0);
+        }
+        wg_next_scale = exp(next_ls);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (i < u_nedo.num_verts) {
+        float free_mask = raw_grad[i].w < 0.5 ? 1.0 : 0.0;
+        float4 d = dir_buf[i];
+        update_out[i] = float4(wg_next_scale * d.xyz * free_mask, free_mask);
+    }
+}

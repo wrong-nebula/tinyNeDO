@@ -1,0 +1,394 @@
+// tinyNeDO for Unity: Planar-DAT step truncation (VT + EE), SDF projection and the substep's finish.
+// A line-for-line port of shaders/planar_dat.wgsl (Apache-2.0); see TinyNedoNet.compute for the porting
+// rules. The separators are adapted from NeDO collision/separators.py and collision/dat.py
+// (Apache-2.0, Copyright (c) 2025-2026 The Newton Developers).
+
+#pragma kernel dat_init
+#pragma kernel dat_vt_truncate
+#pragma kernel dat_ee_truncate
+#pragma kernel dat_apply_pred
+#pragma kernel dat_apply_and_accept
+#pragma kernel dat_truncate_all
+#pragma kernel finish_step
+
+struct DatParams {
+    uint num_verts;
+    uint num_faces;
+    float dt;
+    float gamma;
+    float safe_radius;
+    float sphere_r;
+    float floor_y;
+    uint num_capsules;
+    float4 sphere_pos;
+    float4 box_pos;     // xyz = center, w = active (>0.5)
+    float4 box_half;    // xyz = half extents, w = 0
+    float4 box_rot0;    // xyz = local X axis
+    float4 box_rot1;    // xyz = local Y axis
+    float4 box_rot2;    // xyz = local Z axis
+};
+
+struct Capsule {
+    float4 p0_r;
+    float4 p1_pad;
+    float4 vel;
+};
+
+struct CapsuleSet {
+    uint count;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+    Capsule caps[32];
+};
+
+StructuredBuffer<DatParams> dat_buf;
+#define dat dat_buf[0]
+StructuredBuffer<uint4> faces;
+StructuredBuffer<uint2> vt_pairs;
+StructuredBuffer<uint> pair_counts;    // [0]=vt, [1]=ee
+StructuredBuffer<uint2> edges;
+StructuredBuffer<uint2> ee_pairs;
+StructuredBuffer<CapsuleSet> cap_set_buf;
+#define cap_set cap_set_buf[0]
+
+RWStructuredBuffer<float4> pos_curr;
+RWStructuredBuffer<float4> vel_curr;
+RWStructuredBuffer<float4> candidate;
+RWStructuredBuffer<float4> update_in;
+StructuredBuffer<float4> raw_grad;
+RWStructuredBuffer<float4> last_grad;
+RWStructuredBuffer<float4> last_update;
+RWStructuredBuffer<float4> log_scale;
+RWStructuredBuffer<uint> frac_u32;
+
+struct QueryVertex { float3 pos; uint blocked; };
+StructuredBuffer<QueryVertex> snapshot;
+
+float plane_truncation_t(float3 v, float3 dv, float3 n, float3 d, float gamma, float eps) {
+    float s0 = dot(n, v - d) - eps;
+    float s1 = s0 + dot(n, dv);
+    if (s0 < 0.0) {
+        return s1 >= s0 ? 1.0 : 0.0;
+    }
+    if (s1 >= 0.0) { return 1.0; }
+    return clamp((s0 / max(s0 - s1, 1.0e-20)) * gamma, 0.0, 1.0);
+}
+
+void clip_vertex(uint v_idx, float3 p, float3 dp, float3 n, float3 plane, float eps) {
+    float t = plane_truncation_t(p, dp, n, plane, dat.gamma, eps);
+    if (t < 1.0) {
+        InterlockedMin(frac_u32[v_idx], asuint(t));
+    }
+}
+
+float3 tri_closest_pt(float3 a, float3 b, float3 c, float3 p) {
+    float3 ab = b - a; float3 ac = c - a; float3 ap = p - a;
+    float d1 = dot(ab, ap); float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { return a; }
+    float3 bp = p - b;
+    float d3 = dot(ab, bp); float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { return b; }
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { return a + (d1 / (d1 - d3)) * ab; }
+    float3 cp = p - c;
+    float d5 = dot(ab, cp); float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { return c; }
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { return a + (d2 / (d2 - d6)) * ac; }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        return b + ((d4 - d3) / ((d4 - d3) + (d5 - d6))) * (c - b);
+    }
+    float denom = 1.0 / max(va + vb + vc, 1.0e-12);
+    return a + (vb * denom) * ab + (vc * denom) * ac;
+}
+
+float2 seg_seg_st(float3 p1, float3 q1, float3 p2, float3 q2) {
+    float3 d1 = q1 - p1; float3 d2 = q2 - p2; float3 r = p1 - p2;
+    float a = dot(d1, d1); float e = dot(d2, d2); float f = dot(d2, r);
+    float s = 0.0; float t = 0.0;
+    if (a <= 1.0e-12 && e <= 1.0e-12) { return float2(0.0, 0.0); }
+    if (a <= 1.0e-12) { t = clamp(f / e, 0.0, 1.0); }
+    else {
+        float c = dot(d1, r);
+        if (e <= 1.0e-12) { s = clamp(-c / a, 0.0, 1.0); }
+        else {
+            float b = dot(d1, d2);
+            float denom = a * e - b * b;
+            if (denom > 1.0e-12) { s = clamp((b * f - c * e) / denom, 0.0, 1.0); }
+            t = (b * s + f) / e;
+            if (t < 0.0) { t = 0.0; s = clamp(-c / a, 0.0, 1.0); }
+            else if (t > 1.0) { t = 1.0; s = clamp((b - c) / a, 0.0, 1.0); }
+        }
+    }
+    return float2(s, t);
+}
+
+float3 project_sdf(float3 p_in) {
+    float3 prop = p_in;
+    prop.y = max(prop.y, dat.floor_y);
+    if (dat.sphere_r > 0.0) {
+        float3 rel = prop - dat.sphere_pos.xyz;
+        float d = max(length(rel), 1.0e-6);
+        if (d < dat.sphere_r) {
+            prop = dat.sphere_pos.xyz + rel * (dat.sphere_r / d);
+        }
+    }
+    if (dat.box_pos.w > 0.5) {
+        float3 rel = prop - dat.box_pos.xyz;
+        float3 lp = float3(dot(rel, dat.box_rot0.xyz), dot(rel, dat.box_rot1.xyz), dot(rel, dat.box_rot2.xyz));
+        float3 q = abs(lp) - dat.box_half.xyz;
+        if (q.x < 0.0 && q.y < 0.0 && q.z < 0.0) {
+            float3 sgn = float3(
+                lp.x >= 0.0 ? 1.0 : -1.0,
+                lp.y >= 0.0 ? 1.0 : -1.0,
+                lp.z >= 0.0 ? 1.0 : -1.0);
+            float3 push_l = float3(0.0, 0.0, 0.0);
+            if (q.x >= q.y && q.x >= q.z) { push_l.x = -q.x * sgn.x; }
+            else if (q.y >= q.z) { push_l.y = -q.y * sgn.y; }
+            else { push_l.z = -q.z * sgn.z; }
+            prop += push_l.x * dat.box_rot0.xyz + push_l.y * dat.box_rot1.xyz + push_l.z * dat.box_rot2.xyz;
+        }
+    }
+    uint ncap = min(dat.num_capsules, 32u);
+    [loop] for (uint ci = 0u; ci < ncap; ci++) {
+        Capsule cap = cap_set.caps[ci];
+        float r = cap.p0_r.w;
+        if (r > 0.0) {
+            float3 ab = cap.p1_pad.xyz - cap.p0_r.xyz;
+            float ab2 = dot(ab, ab);
+            float t = ab2 > 1.0e-10 ? clamp(dot(prop - cap.p0_r.xyz, ab) / ab2, 0.0, 1.0) : 0.0;
+            float3 q2 = cap.p0_r.xyz + t * ab;
+            float3 rel2 = prop - q2;
+            float d2 = max(length(rel2), 1.0e-6);
+            if (d2 < r) {
+                prop = q2 + rel2 * (r / d2);
+            }
+        }
+    }
+    return prop;
+}
+
+// Verify the support gap of each axis in both orientations. Represent a vertex as a zero-length
+// edge and an edge as a triangle with a repeated end.
+struct Separator {
+    float3 normal;
+    float gap;
+    float3 support;
+};
+
+Separator make_separator(float3 normal, float gap, float3 support) {
+    Separator s;
+    s.normal = normal;
+    s.gap = gap;
+    s.support = support;
+    return s;
+}
+
+Separator certify(Separator best, float3 axis, float3 a, float3 b, float3 c, float3 d, float3 e) {
+    float len = length(axis);
+    if (len <= 1.0e-9) { return best; }
+    float3 n = axis / len;
+    float pa = dot(n, a - c);
+    float pb = dot(n, b - c);
+    float pd = dot(n, d - c);
+    float pe = dot(n, e - c);
+    float gap = min(pa, pb) - max(0.0, max(pd, pe));
+    if (gap > best.gap) {
+        float3 peak = pe > pd ? e : d;
+        return make_separator(n, gap, max(pd, pe) > 0.0 ? peak : c);
+    }
+    float rev = min(0.0, min(pd, pe)) - max(pa, pb);
+    if (rev > best.gap) {
+        float3 low = pe < pd ? e : d;
+        return make_separator(-n, rev, min(pd, pe) < 0.0 ? low : c);
+    }
+    return best;
+}
+
+float pair_eps(float3 a, float3 b, float3 c, float3 d) {
+    float3 scale = max(max(abs(a), abs(b)), max(abs(c), abs(d)));
+    return max(1.0e-6, 4.7683716e-7 * max(scale.x, max(scale.y, scale.z)));
+}
+
+float3 division_plane(Separator s, float pos, float neg, float eps) {
+    float ratio = 0.5;
+    if (s.gap >= 2.0 * eps && pos + neg > 0.0) {
+        float lo = max(0.05, eps / s.gap);
+        ratio = clamp(neg / (pos + neg), lo, 1.0 - lo);
+    }
+    return s.support + (ratio * s.gap) * s.normal;
+}
+
+float3 segment_delta(float3 p, float3 a, float3 b) {
+    float3 ab = b - a;
+    return p - a - ab * clamp(dot(p - a, ab) / max(dot(ab, ab), 1.0e-18), 0.0, 1.0);
+}
+
+// Project the proposal BEFORE computing separators. A correction applied afterwards could move a
+// vertex through the plane it just respected.
+[numthreads(64, 1, 1)]
+void dat_init(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= dat.num_verts) { return; }
+    float4 p = candidate[i];
+    // Keep the original substep speed limit on the proposal so a vertex at that limit can still
+    // slide tangentially during optimization.
+    float3 origin = pos_curr[i].xyz;
+    float3 offset = (p.xyz - origin) + update_in[i].xyz;
+    float len = length(offset);
+    if (len > dat.safe_radius && dat.safe_radius > 0.0) {
+        update_in[i] = float4(offset * (dat.safe_radius / len) - (p.xyz - origin), update_in[i].w);
+    }
+    if (p.w < 0.5) {
+        float3 proposed = p.xyz + update_in[i].xyz;
+        float3 projected = project_sdf(proposed);
+        if (any(projected != proposed)) {
+            update_in[i] = float4(projected - p.xyz, update_in[i].w);
+        }
+    }
+    frac_u32[i] = snapshot[i].blocked != 0u ? 0u : asuint(1.0);
+}
+
+void dat_vt_truncate_at(uint3 gid) {
+    if (gid.x >= pair_counts[0]) { return; }
+    uint2 pair = vt_pairs[gid.x];
+    uint v = pair.x;
+    uint4 f = faces[pair.y];
+    float3 p = candidate[v].xyz;
+    float3 a = candidate[f.x].xyz;
+    float3 b = candidate[f.y].xyz;
+    float3 c = candidate[f.z].xyz;
+    float eps = pair_eps(p, a, b, c);
+    Separator s = certify((Separator)0, p - tri_closest_pt(a, b, c, p), p, p, a, b, c);
+    if (s.gap < 2.0 * eps) {
+        float3 face = cross(b - a, c - a);
+        s = certify(s, face, p, p, a, b, c);
+        s = certify(s, segment_delta(p, a, b), p, p, a, b, c);
+        s = certify(s, segment_delta(p, b, c), p, p, a, b, c);
+        s = certify(s, segment_delta(p, c, a), p, p, a, b, c);
+    }
+    if (s.gap <= 0.0) { return; }
+    float3 n = s.normal;
+    float3 dv = update_in[v].xyz;
+    float3 da = update_in[f.x].xyz;
+    float3 db = update_in[f.y].xyz;
+    float3 dc = update_in[f.z].xyz;
+    float pos = max(-dot(n, dv), 0.0);
+    float neg = max(0.0, max(dot(n, da), max(dot(n, db), dot(n, dc))));
+    float3 plane = division_plane(s, pos, neg, eps);
+    clip_vertex(v, p, dv, n, plane, eps);
+    clip_vertex(f.x, a, da, -n, plane, eps);
+    clip_vertex(f.y, b, db, -n, plane, eps);
+    clip_vertex(f.z, c, dc, -n, plane, eps);
+}
+
+void dat_ee_truncate_at(uint3 gid) {
+    if (gid.x >= pair_counts[1]) { return; }
+    uint2 pair = ee_pairs[gid.x];
+    uint2 ea = edges[pair.x];
+    uint2 eb = edges[pair.y];
+    float3 a = candidate[ea.x].xyz;
+    float3 b = candidate[ea.y].xyz;
+    float3 c = candidate[eb.x].xyz;
+    float3 d = candidate[eb.y].xyz;
+    float2 st = seg_seg_st(a, b, c, d);
+    // WGSL mix(e1, e2, e3) is e1 * (1 - e3) + e2 * e3 (HLSL lerp rounds differently)
+    float3 axis = (a * (1.0 - st.x) + b * st.x) - (c * (1.0 - st.y) + d * st.y);
+    float eps = pair_eps(a, b, c, d);
+    Separator s = certify((Separator)0, axis, a, b, c, d, d);
+    if (s.gap < 2.0 * eps) {
+        s = certify(s, cross(b - a, d - c), a, b, c, d, d);
+        s = certify(s, segment_delta(a, c, d), a, b, c, d, d);
+        s = certify(s, segment_delta(b, c, d), a, b, c, d, d);
+        s = certify(s, segment_delta(c, a, b), a, b, c, d, d);
+        s = certify(s, segment_delta(d, a, b), a, b, c, d, d);
+    }
+    if (s.gap <= 0.0) { return; }
+    float3 n = s.normal;
+    float3 da = update_in[ea.x].xyz;
+    float3 db = update_in[ea.y].xyz;
+    float3 dc = update_in[eb.x].xyz;
+    float3 dd = update_in[eb.y].xyz;
+    float pos = max(0.0, max(-dot(n, da), -dot(n, db)));
+    float neg = max(0.0, max(dot(n, dc), dot(n, dd)));
+    float3 plane = division_plane(s, pos, neg, eps);
+    clip_vertex(ea.x, a, da, n, plane, eps);
+    clip_vertex(ea.y, b, db, n, plane, eps);
+    clip_vertex(eb.x, c, dc, -n, plane, eps);
+    clip_vertex(eb.y, d, dd, -n, plane, eps);
+}
+
+// Intersect the clipped ray with the query sphere. Radially projecting its endpoint instead would
+// change direction and invalidate the separators.
+float motion_budget(float3 offset, float3 delta) {
+    float radius = dat.safe_radius;
+    float a = dot(delta, delta);
+    if (radius <= 0.0 || length(offset + delta) <= radius || a == 0.0) {
+        return 1.0;
+    }
+    float b = dot(offset, delta);
+    float c = dot(offset, offset) - radius * radius;
+    float disc = sqrt(max(0.0, b * b - a * c));
+    float t = (disc - b) / a;
+    if (b >= 0.0) { t = -c / max(b + disc, 1.0e-30); }
+    return clamp(t, 0.0, 1.0);
+}
+
+float3 accepted_position(uint i, float3 p) {
+    float3 delta = update_in[i].xyz * asfloat(frac_u32[i]);
+    return p + delta * motion_budget(p - snapshot[i].pos, delta);
+}
+
+[numthreads(64, 1, 1)]
+void dat_apply_pred(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= dat.num_verts) { return; }
+    float4 cur = candidate[i];
+    candidate[i] = float4(accepted_position(i, cur.xyz), cur.w);
+}
+
+[numthreads(64, 1, 1)]
+void dat_apply_and_accept(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    // dat_commit_scale (planar_dat.wgsl), folded in: nothing else in this pass reads log_scale.
+    if (i == 0u) { log_scale[0] = log_scale[1]; }
+    if (i >= dat.num_verts) { return; }
+    float4 cur = candidate[i];
+    float3 prop = accepted_position(i, cur.xyz);
+    candidate[i] = float4(prop, cur.w);
+    last_grad[i] = raw_grad[i];
+    last_update[i] = float4(prop - cur.xyz, 0.0);
+}
+
+// 4. Finish substep: commit velocity (including kinematic bone velocity) & position
+[numthreads(64, 1, 1)]
+void finish_step(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= dat.num_verts) { return; }
+    float4 prev = pos_curr[i];
+    float4 next = candidate[i];
+    float3 v_new = (next.xyz - prev.xyz) / dat.dt;
+    pos_curr[i] = float4(next.xyz, prev.w);
+    vel_curr[i] = float4(v_new, vel_curr[i].w);
+}
+
+// ============================================================================
+// The truncation kernels, over the bodies above, and dat_truncate_all: dat_vt_truncate and
+// dat_ee_truncate in one dispatch, VT workgroups first (build_indirect writes the total). Both only take
+// the minimum of frac_u32 (InterlockedMin), so together they give the same bits.
+// ============================================================================
+[numthreads(64, 1, 1)]
+void dat_vt_truncate(uint3 gid : SV_DispatchThreadID) { dat_vt_truncate_at(gid); }
+
+[numthreads(64, 1, 1)]
+void dat_ee_truncate(uint3 gid : SV_DispatchThreadID) { dat_ee_truncate_at(gid); }
+
+[numthreads(64, 1, 1)]
+void dat_truncate_all(uint3 lid : SV_GroupThreadID, uint3 wid : SV_GroupID) {
+    uint g = wid.x;
+    uint gt = (pair_counts[0] + 63u) / 64u;
+    if (g < gt) { dat_vt_truncate_at(uint3(g * 64u + lid.x, 0u, 0u)); return; }
+    dat_ee_truncate_at(uint3((g - gt) * 64u + lid.x, 0u, 0u));
+}
