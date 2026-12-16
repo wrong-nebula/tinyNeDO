@@ -26,7 +26,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint _pad0;
+    uint centralized;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf  { float16_t weights[]; };
@@ -67,19 +67,23 @@ void main() {
         tg_beta[tid] = weights[1504u + tid];
     }
     if (tid == 0u) {
-        float peak = 0.0, total_free = 0.0;
-        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
-            peak = max(peak, reduce_stats[p].x);
-            total_free += reduce_stats[p].z;
+        if (u.centralized != 0u) {
+            tg_rms = reduce_stats[u.num_reduce_parts].x;
+        } else {
+            float peak = 0.0, total_free = 0.0;
+            for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+                peak = max(peak, reduce_stats[p].x);
+                total_free += reduce_stats[p].z;
+            }
+            float inv_peak = peak > 0.0 ? 1.0 / peak : 1.0;
+            float sq_sum = 0.0;
+            for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+                float r = reduce_stats[p].x * inv_peak;
+                sq_sum += reduce_stats[p].y * (r * r);
+            }
+            float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
+            tg_rms = max(peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
         }
-        float inv_peak = peak > 0.0 ? 1.0 / peak : 1.0;
-        float sq_sum = 0.0;
-        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
-            float r = reduce_stats[p].x * inv_peak;
-            sq_sum += reduce_stats[p].y * (r * r);
-        }
-        float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
-        tg_rms = max(peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
         tg_inv_scale = 1.0 / max(exp(log_scale[0].xyz), vec3(TINY_F32));
     }
     barrier();

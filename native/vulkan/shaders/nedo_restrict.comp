@@ -18,10 +18,25 @@ layout(set = 0, binding = 1, std430) readonly buffer VBuf         { float16_t v_
 layout(set = 0, binding = 2, std430) buffer CoarseAccBuf          { int coarse_acc[]; };
 
 void main() {
-    uint gid = gl_GlobalInvocationID.x;
-    uint i = gid >> 5u;
-    if (i >= u.num_verts) return;
-    uint o = gid & 31u;
-    uint cid = cluster_id[i];
-    atomicAdd(coarse_acc[cid * W + o], int(round(float(v_buf[gid]) * POOL_SCALE)));
+    uint tid = gl_LocalInvocationID.x;
+    uint block = tid >> 5u;
+    uint o = tid & 31u;
+    uint v_start = gl_WorkGroupID.x * 16u + block * 8u;
+    if (v_start >= u.num_verts) return;
+    uint v_end = min(v_start + 8u, u.num_verts);
+
+    uint cur_cid = cluster_id[v_start];
+    int acc = int(round(float(v_buf[v_start * W + o]) * POOL_SCALE));
+    for (uint v = v_start + 1u; v < v_end; ++v) {
+        uint cid = cluster_id[v];
+        int val = int(round(float(v_buf[v * W + o]) * POOL_SCALE));
+        if (cid == cur_cid) {
+            acc += val;
+        } else {
+            if (acc != 0) atomicAdd(coarse_acc[cur_cid * W + o], acc);
+            cur_cid = cid;
+            acc = val;
+        }
+    }
+    if (acc != 0) atomicAdd(coarse_acc[cur_cid * W + o], acc);
 }

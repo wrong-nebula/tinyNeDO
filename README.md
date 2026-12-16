@@ -102,9 +102,9 @@ Measured end-to-end **full physics + 16 V-cycle iterations/frame** (`2 substeps 
 
 Numerical parity vs PyTorch FP32 reference (`weights/tiny_nedo_v2_w32.f32.bin`): WGSL FP32 **`1.16e-9`**, WGSL FP16 SRAM **`2.00e-6`**, Metal `simdgroup_matrix` **`4.01e-6`**, CUDA FP16 Tensor Core `wmma` **`9.10e-6`** (Vulkan `VK_KHR_cooperative_matrix` parity: **`1.32e-6`** vs Repo GLSL / **`5.45e-6`** vs Scalar FP16).
 
-### Native Vulkan 1.3 + Cooperative Matrix (`Intel Lunar Lake Xe2` & `NVIDIA RTX 4090`)
+### Native Vulkan 1.3 (`Intel Lunar Lake Xe2`, `NVIDIA RTX 4090` & `AMD Radeon` iGPU)
 
-Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks (`2050 MHz`), comparing the live-switchable Vulkan compute paths (`native/vulkan/`, Linux & Windows MSVC builds, adaptive CoopMat / CoopMat2 / Scalar FP16 auto-selection):
+Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks (`2050 MHz`), comparing the live-switchable Vulkan compute paths (`native/vulkan/`, Linux & Windows MSVC builds, adaptive Repo GLSL / Scalar FP16 / CoopMat / CoopMat2 auto-selection):
 
 | Workload (16 solver iters) | Repo GLSL 450 | Scalar FP16 | **CoopMat XMX (`8×16×16`)** | Speedup vs Scalar / Repo |
 | :--- | ---: | ---: | ---: | :---: |
@@ -115,7 +115,7 @@ Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks
 | `181×181` (`32,761 v`, 16 iters) | 58.14 ms | 65.93 ms | **40.68 ms** *(24.6 FPS)* | **1.62×** / **1.43×** |
 | **3-Layer Sphere** (`sphere3`, full v3 scene + self-contact) | 8.37 ms | 8.71 ms | **4.33 ms** *(231 FPS)* | **2.01×** / **1.93×** |
 
-On **NVIDIA GeForce RTX 4090** (16 solver iters, median GPU timestamps), `Auto` selects `VK_NV_cooperative_matrix2` on smaller/medium meshes and `VK_KHR_cooperative_matrix` at `256×256`: **`1.325 ms`** (`33×33`, CoopMat2 vs `1.727 ms` Scalar), **`2.107 ms`** (`128×128`, CoopMat2 vs `2.874 ms` Scalar), and **`5.981 ms`** (`256×256`, CoopMat vs `6.462 ms` Scalar).
+On the `256×256` grid (16 solver iterations, no rendering), tiled updates and full-extent contact search reduced **RTX 4090** CoopMat2 step time from **8.35 to 5.31 ms** (36.4% less GPU time). On the **Ryzen 9 7950X integrated Radeon**, Repo GLSL fell from **877.59 to 200.26 ms** (77.2% less). See the [Vulkan performance table](native/vulkan/README.md#rtx-4090-and-integrated-radeon-fixed-point-scatter) for all four paths, grid sizes and measurement details.
 
 See [`native/vulkan/README.md`](native/vulkan/README.md) for Linux (`make`/`CMake`) and Windows (`build.ps1`/MSVC) build, parity test, and interactive Dear ImGui demo instructions.
 

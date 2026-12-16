@@ -152,6 +152,14 @@ FP16 activations (the variants in `tolerances.json` → `variants`):
 | `*.log_scale` | `5e-4` | `1.3e-4` | `5e-4` | `5.2e-5` | `8.3e-5` |
 | `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1e-5` | `1.5e-6` | `1.5e-6` |
 
+A staged-device and mapped-storage run on an NVIDIA RTX 4090 (driver 580.159.03)
+also exercises `vulkan-coopmat` and `vulkan-coopmat2`. These round intermediate matrix
+inputs to FP16, unlike the scalar Vulkan kernels, and use the existing Metal/CUDA
+matrix precision limits (`1e-2`, `8e-3`, `5e-4`). Their measured worst errors across
+the six scenes were `4.97e-3` forward, `3.34e-3` forward.small and `1.62e-4` log-scale.
+Only those two variants receive these overrides; all gradient, trajectory and
+invariant limits remain unchanged.
+
 A tagged result directory (`<backend>-<variant>-<tag>`, e.g. a repeat run) gets the limits of
 `<backend>-<variant>`.
 

@@ -1,6 +1,7 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 // ============================================================================
-// Exact port of tinyNeDO's existing repo GLSL 450 Stage-3 compute kernel
+// Four-output tiled port of tinyNeDO's existing repo GLSL 450 Stage-3 compute kernel
 // (`integrations/godot/addons/tinynedo/shaders/tiny_nedo_v2.glsl`):
 // packed uint + unpackHalf2x16() + barrier-based shared pool reduction.
 // ============================================================================
@@ -15,7 +16,6 @@ const float NORM_EPS = 1.0e-5;
 const float POOL_SCALE = 4096.0;
 
 const uint S3_BASE_U32 = 768u;
-const uint S3_COUNT_U32 = 3218u;
 const uint OFF_PROJ_W = 0u;
 const uint OFF_PROJ_B = 1024u;
 const uint OFF_W3 = 1056u;
@@ -37,19 +37,18 @@ layout(push_constant) uniform NedoPC {
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { uint weights_u32[]; };
 layout(set = 0, binding = 1, std430) readonly buffer CsrRowBuf  { uint csr_row_ptr[]; };
 layout(set = 0, binding = 2, std430) readonly buffer CsrNbrBuf  { uint csr_neighbors[]; };
-layout(set = 0, binding = 3, std430) readonly buffer H0Buf      { float h0_buf[]; };
+layout(set = 0, binding = 3, std430) readonly buffer H0Buf { vec4 h0_buf[]; };
 layout(set = 0, binding = 4, std430) readonly buffer VBuf       { float16_t v_buf[]; };
 layout(set = 0, binding = 5, std430) writeonly buffer DirBuf    { vec4 dir_buf[]; };
 layout(set = 0, binding = 6, std430) buffer PoolAccBuf          { int pool_acc[]; };
 layout(set = 0, binding = 7, std430) readonly buffer ClusterBuf { uint cluster_id[]; };
-layout(set = 0, binding = 8, std430) readonly buffer CoarseBuf  { float coarse_out[]; };
+layout(set = 0, binding = 8, std430) readonly buffer CoarseBuf  { vec4 coarse_out[]; };
 
-shared uint s_s3_u32[3218];
 shared float s_pool[512];
 
-float s3w(uint idx) {
-    vec2 pair = unpackHalf2x16(s_s3_u32[idx >> 1u]);
-    return ((idx & 1u) == 0u) ? pair.x : pair.y;
+vec4 weights4(uint idx) {
+    uint word = S3_BASE_U32 + idx / 2u;
+    return vec4(unpackHalf2x16(weights_u32[word]), unpackHalf2x16(weights_u32[word + 1u]));
 }
 
 float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
@@ -66,10 +65,6 @@ float gelu(float x) { return 0.5 * x * (1.0 + approx_erf(x * 0.7071067811865476)
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint tid = gl_LocalInvocationID.x;
-    for (uint idx = tid; idx < S3_COUNT_U32; idx += WG_SIZE) {
-        s_s3_u32[idx] = weights_u32[S3_BASE_U32 + idx];
-    }
-    barrier();
 
     float h_ln[32];
     for (uint c = 0u; c < W; ++c) h_ln[c] = 0.0;
@@ -81,17 +76,20 @@ void main() {
         for (uint c = 0u; c < W; ++c) m[c] = 0.0;
         for (uint e = st; e < en; ++e) {
             uint nbb = csr_neighbors[e] * W;
-            for (uint c = 0u; c < W; ++c) m[c] += float(v_buf[nbb + c]);
+            [[unroll]] for (uint c = 0u; c < W; ++c) m[c] += float(v_buf[nbb + c]);
         }
         for (uint c = 0u; c < W; ++c) m[c] *= inv_d;
 
-        uint base = i * W;
-        uint cbase = cluster_id[i] * W;
+        uint base = i * (W / 4u);
+        uint cbase = cluster_id[i] * (W / 4u);
         float r[32], rm = 0.0;
-        for (uint o = 0u; o < W; ++o) {
-            float acc = (h0_buf[base + o] + coarse_out[cbase + o]) + s3w(OFF_PROJ_B + o);
-            for (uint k = 0u; k < W; ++k) acc += m[k] * s3w(OFF_PROJ_W + k * W + o);
-            r[o] = acc; rm += acc;
+        for (uint o = 0u; o < W; o += 4u) {
+            vec4 acc = h0_buf[base + o / 4u] + coarse_out[cbase + o / 4u] + weights4(OFF_PROJ_B + o);
+            [[unroll]] for (uint k = 0u; k < W; ++k) acc += m[k] * weights4(OFF_PROJ_W + k * W + o);
+            for (uint j = 0u; j < 4u; ++j) {
+                r[o + j] = acc[j];
+                rm += acc[j];
+            }
         }
         rm *= (1.0 / 32.0);
         float rv = 0.0; for (uint o = 0u; o < W; ++o) { float d = r[o] - rm; rv += d * d; }
@@ -99,16 +97,19 @@ void main() {
         float r_ln[32]; for (uint o = 0u; o < W; ++o) r_ln[o] = (r[o] - rm) * ris;
 
         float mid[64];
-        for (uint o = 0u; o < HIDDEN; ++o) {
-            float acc = s3w(OFF_B3 + o);
-            for (uint k = 0u; k < W; ++k) acc += r_ln[k] * s3w(OFF_W3 + k * HIDDEN + o);
-            mid[o] = gelu(acc);
+        for (uint o = 0u; o < HIDDEN; o += 4u) {
+            vec4 acc = weights4(OFF_B3 + o);
+            [[unroll]] for (uint k = 0u; k < W; ++k) acc += r_ln[k] * weights4(OFF_W3 + k * HIDDEN + o);
+            for (uint j = 0u; j < 4u; ++j) mid[o + j] = gelu(acc[j]);
         }
         float ho[32], hm = 0.0;
-        for (uint o = 0u; o < W; ++o) {
-            float acc = r[o] + s3w(OFF_B4 + o);
-            for (uint k = 0u; k < HIDDEN; ++k) acc += mid[k] * s3w(OFF_W4 + k * W + o);
-            ho[o] = acc; hm += acc;
+        for (uint o = 0u; o < W; o += 4u) {
+            vec4 acc = vec4(r[o], r[o + 1u], r[o + 2u], r[o + 3u]) + weights4(OFF_B4 + o);
+            [[unroll]] for (uint k = 0u; k < HIDDEN; ++k) acc += mid[k] * weights4(OFF_W4 + k * W + o);
+            for (uint j = 0u; j < 4u; ++j) {
+                ho[o + j] = acc[j];
+                hm += acc[j];
+            }
         }
         hm *= (1.0 / 32.0);
         float hv = 0.0; for (uint o = 0u; o < W; ++o) { float d = ho[o] - hm; hv += d * d; }
@@ -116,15 +117,14 @@ void main() {
         for (uint o = 0u; o < W; ++o) h_ln[o] = (ho[o] - hm) * his;
 
         float dh[32];
-        for (uint o = 0u; o < W; ++o) {
-            float acc = s3w(OFF_D1_B + o);
-            for (uint k = 0u; k < W; ++k) acc += h_ln[k] * s3w(OFF_D1_W + k * W + o);
-            dh[o] = silu(acc);
+        for (uint o = 0u; o < W; o += 4u) {
+            vec4 acc = weights4(OFF_D1_B + o);
+            [[unroll]] for (uint k = 0u; k < W; ++k) acc += h_ln[k] * weights4(OFF_D1_W + k * W + o);
+            for (uint j = 0u; j < 4u; ++j) dh[o + j] = silu(acc[j]);
         }
-        vec3 d3 = vec3(s3w(OFF_D2_B), s3w(OFF_D2_B + 1u), s3w(OFF_D2_B + 2u));
-        for (uint k = 0u; k < W; ++k) {
-            uint row = OFF_D2_W + k * 4u;
-            d3 += dh[k] * vec3(s3w(row), s3w(row + 1u), s3w(row + 2u));
+        vec3 d3 = weights4(OFF_D2_B).xyz;
+        [[unroll]] for (uint k = 0u; k < W; ++k) {
+            d3 += dh[k] * weights4(OFF_D2_W + k * 4u).xyz;
         }
         dir_buf[i] = vec4(safe_tanh(d3.x), safe_tanh(d3.y), safe_tanh(d3.z), 1.0);
     }

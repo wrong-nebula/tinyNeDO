@@ -9,7 +9,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 64) in;
+#ifndef UPDATE_VERTS
+#define UPDATE_VERTS 32
+#endif
+layout(local_size_x = UPDATE_VERTS * 2) in;
 
 #ifdef COOPMAT2
 const uint TILE_N = 32u;
@@ -21,16 +24,18 @@ const uint TILE_K = 16u;
 const uint ROWS = 16u;
 const float NORM_EPS = 1.0e-5;
 const float POOL_SCALE = 4096.0;
-const uint OFF_PROJ_W = 0u;
-const uint OFF_PROJ_B = 1024u;
-const uint OFF_W3 = 1056u;
-const uint OFF_B3 = 3104u;
-const uint OFF_W4 = 3168u;
-const uint OFF_B4 = 5216u;
-const uint OFF_D1_W = 5248u;
-const uint OFF_D1_B = 6272u;
-const uint OFF_D2_W = 6304u;
-const uint OFF_D2_B = 6432u;
+// Read stage 3 directly after the encoder, without a per-workgroup weight copy.
+const uint S3 = 1536u;
+const uint OFF_PROJ_W = S3;
+const uint OFF_PROJ_B = S3 + 1024u;
+const uint OFF_W3 = S3 + 1056u;
+const uint OFF_B3 = S3 + 3104u;
+const uint OFF_W4 = S3 + 3168u;
+const uint OFF_B4 = S3 + 5216u;
+const uint OFF_D1_W = S3 + 5248u;
+const uint OFF_D1_B = S3 + 6272u;
+const uint OFF_D2_W = S3 + 6304u;
+const uint OFF_D2_B = S3 + 6432u;
 
 layout(push_constant) uniform NedoPC {
     uint num_verts;
@@ -43,15 +48,14 @@ layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { float16_t weig
 layout(set = 0, binding = 1, std430) readonly buffer CsrRowBuf { uint csr_row_ptr[]; };
 layout(set = 0, binding = 2, std430) readonly buffer CsrNbrBuf { uint csr_neighbors[]; };
 layout(set = 0, binding = 3, std430) readonly buffer H0Buf { float h0_buf[]; };
-layout(set = 0, binding = 4, std430) readonly buffer VBuf { float16_t v_buf[]; };
+layout(set = 0, binding = 4, std430) readonly buffer VBuf { f16vec4 v_buf[]; };
 layout(set = 0, binding = 5, std430) writeonly buffer DirBuf { vec4 dir_buf[]; };
 layout(set = 0, binding = 6, std430) buffer PoolAccBuf { int pool_acc[]; };
 layout(set = 0, binding = 7, std430) readonly buffer ClusterBuf { uint cluster_id[]; };
 layout(set = 0, binding = 8, std430) readonly buffer CoarseBuf { float coarse_out[]; };
 
-shared float16_t tg_s3[6436];
-shared float16_t s_in[2][ROWS * 64];
-shared float s_out[2][ROWS * 64];
+shared float16_t s_in[UPDATE_VERTS / 16][ROWS * 64];
+shared float s_out[UPDATE_VERTS / 16][ROWS * 64];
 
 float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
 float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
@@ -65,24 +69,29 @@ float approx_erf(float x) {
 float gelu(float x) { return 0.5 * x * (1.0 + approx_erf(x * 0.7071067811865476)); }
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
     uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
-    for (uint k = tid; k < 6436u; k += 64u) tg_s3[k] = weights[1536u + k];
-    barrier();
 
-    uint base = gl_WorkGroupID.x * 32u + sg * ROWS;
+    uint base = gl_WorkGroupID.x * UPDATE_VERTS + sg * ROWS;
     if (base >= u.num_verts) return;
     uint valid = min(ROWS, u.num_verts - base);
-    for (uint row = 0u; row < ROWS; ++row) {
-        float sum = 0.0;
-        if (row < valid) {
-            uint v = base + row;
-            uint start = csr_row_ptr[v], end = csr_row_ptr[v + 1u];
-            for (uint e = start; e < end; ++e) sum += float(v_buf[csr_neighbors[e] * 32u + lane]);
-            sum /= float(max(end - start, 1u));
+    // Two lanes per vertex traverse all 16 CSR rows concurrently, in neighbor order.
+    uint vertex = base + (lane >> 1u);
+    uint channel = (lane & 1u) * 4u;
+    vec4 sums[4] = vec4[4](vec4(0), vec4(0), vec4(0), vec4(0));
+    float degree = 1.0;
+    if (vertex < u.num_verts) {
+        uint start = csr_row_ptr[vertex], end = csr_row_ptr[vertex + 1u];
+        for (uint e = start; e < end; ++e) {
+            uint nb = csr_neighbors[e] * 8u + channel;
+            for (uint j = 0u; j < 4u; ++j) sums[j] += vec4(v_buf[nb + j]);
         }
-        s_in[sg][row * 32u + lane] = float16_t(sum);
+        degree = float(max(end - start, 1u));
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        vec4 m = sums[j] / degree;
+        for (uint k = 0u; k < 4u; ++k)
+            s_in[sg][lane * 16u + j * 4u + k] = float16_t(m[k]);
     }
     subgroupMemoryBarrierShared();
     subgroupBarrier();
@@ -94,7 +103,7 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, ROWS, TILE_K, gl_MatrixUseA> a;
             coopmat<float16_t, gl_ScopeSubgroup, TILE_K, TILE_N, gl_MatrixUseB> b;
             coopMatLoad(a, s_in[sg], k, 32u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b, tg_s3, OFF_PROJ_W + k * 32u + n, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, weights, OFF_PROJ_W + k * 32u + n, 32u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(a, b, acc);
         }
         coopMatStore(acc, s_out[sg], n, 32u, gl_CooperativeMatrixLayoutRowMajor);
@@ -109,7 +118,7 @@ void main() {
             uint v = base + row;
             h0 = h0_buf[v * 32u + lane] + coarse_out[cluster_id[v] * 32u + lane];
         }
-        float r = h0 + float(tg_s3[OFF_PROJ_B + lane]) + s_out[sg][row * 32u + lane];
+        float r = h0 + float(weights[OFF_PROJ_B + lane]) + s_out[sg][row * 32u + lane];
         residual[row] = r;
         float mean = subgroupAdd(r) * (1.0 / 32.0);
         float d = r - mean;
@@ -126,7 +135,7 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, ROWS, TILE_K, gl_MatrixUseA> a;
             coopmat<float16_t, gl_ScopeSubgroup, TILE_K, TILE_N, gl_MatrixUseB> b;
             coopMatLoad(a, s_in[sg], k, 32u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b, tg_s3, OFF_W3 + k * 64u + n, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, weights, OFF_W3 + k * 64u + n, 64u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(a, b, acc);
         }
         coopMatStore(acc, s_out[sg], n, 64u, gl_CooperativeMatrixLayoutRowMajor);
@@ -134,7 +143,7 @@ void main() {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     for (uint k = lane; k < ROWS * 64u; k += 32u)
-        s_in[sg][k] = float16_t(gelu(s_out[sg][k] + float(tg_s3[OFF_B3 + (k & 63u)])));
+        s_in[sg][k] = float16_t(gelu(s_out[sg][k] + float(weights[OFF_B3 + (k & 63u)])));
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 
@@ -145,7 +154,7 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, ROWS, TILE_K, gl_MatrixUseA> a;
             coopmat<float16_t, gl_ScopeSubgroup, TILE_K, TILE_N, gl_MatrixUseB> b;
             coopMatLoad(a, s_in[sg], k, 64u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b, tg_s3, OFF_W4 + k * 32u + n, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, weights, OFF_W4 + k * 32u + n, 32u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(a, b, acc);
         }
         coopMatStore(acc, s_out[sg], n, 32u, gl_CooperativeMatrixLayoutRowMajor);
@@ -155,7 +164,7 @@ void main() {
 
     float pool = 0.0;
     for (uint row = 0u; row < ROWS; ++row) {
-        float h = residual[row] + float(tg_s3[OFF_B4 + lane]) + s_out[sg][row * 32u + lane];
+        float h = residual[row] + float(weights[OFF_B4 + lane]) + s_out[sg][row * 32u + lane];
         float mean = subgroupAdd(h) * (1.0 / 32.0);
         float d = h - mean;
         float inv_std = inversesqrt(subgroupAdd(d * d) * (1.0 / 32.0) + NORM_EPS);
@@ -174,7 +183,7 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, ROWS, TILE_K, gl_MatrixUseA> a;
             coopmat<float16_t, gl_ScopeSubgroup, TILE_K, TILE_N, gl_MatrixUseB> b;
             coopMatLoad(a, s_in[sg], k, 32u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b, tg_s3, OFF_D1_W + k * 32u + n, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, weights, OFF_D1_W + k * 32u + n, 32u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(a, b, acc);
         }
         coopMatStore(acc, s_out[sg], n, 32u, gl_CooperativeMatrixLayoutRowMajor);
@@ -182,12 +191,12 @@ void main() {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 
-    vec3 d2w = vec3(float(tg_s3[OFF_D2_W + lane * 4u]),
-                    float(tg_s3[OFF_D2_W + lane * 4u + 1u]),
-                    float(tg_s3[OFF_D2_W + lane * 4u + 2u]));
-    vec3 d2b = vec3(float(tg_s3[OFF_D2_B]), float(tg_s3[OFF_D2_B + 1u]), float(tg_s3[OFF_D2_B + 2u]));
+    vec3 d2w = vec3(float(weights[OFF_D2_W + lane * 4u]),
+                    float(weights[OFF_D2_W + lane * 4u + 1u]),
+                    float(weights[OFF_D2_W + lane * 4u + 2u]));
+    vec3 d2b = vec3(float(weights[OFF_D2_B]), float(weights[OFF_D2_B + 1u]), float(weights[OFF_D2_B + 2u]));
     for (uint row = 0u; row < valid; ++row) {
-        float h = silu(s_out[sg][row * 32u + lane] + float(tg_s3[OFF_D1_B + lane]));
+        float h = silu(s_out[sg][row * 32u + lane] + float(weights[OFF_D1_B + lane]));
         vec3 d = subgroupAdd(h * d2w);
         if (lane == 0u) {
             d += d2b;

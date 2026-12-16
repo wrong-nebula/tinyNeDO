@@ -1,23 +1,21 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // ============================================================================
-// STAGE 3A: Non-CoopMat Vulkan FP16 SRAM + subgroupAdd (12.8 KB SRAM)
-// Direct Vulkan equivalent of `nedo_update_scalar` in Metal / WebGPU subgroups.
+// STAGE 3A: Non-CoopMat Vulkan FP16 weights + subgroupAdd
 // ============================================================================
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const uint W = 32u;
 const uint HIDDEN = 64u;
-const uint WG_SIZE = 64u;
 const float NORM_EPS = 1.0e-5;
 const float POOL_SCALE = 4096.0;
 
 const uint S3_BASE    = 1536u;
-const uint S3_COUNT   = 6436u;
 const uint OFF_PROJ_W = 0u;
 const uint OFF_PROJ_B = 1024u;
 const uint OFF_W3     = 1056u;
@@ -36,17 +34,20 @@ layout(push_constant) uniform NedoPC {
     uint _pad0;
 } u;
 
-layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { float16_t weights[]; };
+layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { f16vec4 weights[]; };
 layout(set = 0, binding = 1, std430) readonly buffer CsrRowBuf  { uint csr_row_ptr[]; };
 layout(set = 0, binding = 2, std430) readonly buffer CsrNbrBuf  { uint csr_neighbors[]; };
-layout(set = 0, binding = 3, std430) readonly buffer H0Buf      { float h0_buf[]; };
+layout(set = 0, binding = 3, std430) readonly buffer H0Buf { vec4 h0_buf[]; };
 layout(set = 0, binding = 4, std430) readonly buffer VBuf       { float16_t v_buf[]; };
 layout(set = 0, binding = 5, std430) writeonly buffer DirBuf    { vec4 dir_buf[]; };
 layout(set = 0, binding = 6, std430) buffer PoolAccBuf          { int pool_acc[]; };
 layout(set = 0, binding = 7, std430) readonly buffer ClusterBuf { uint cluster_id[]; };
-layout(set = 0, binding = 8, std430) readonly buffer CoarseBuf  { float coarse_out[]; };
+layout(set = 0, binding = 8, std430) readonly buffer CoarseBuf  { vec4 coarse_out[]; };
 
-shared float16_t tg_s3[6436];
+// Tile independent output channels, keeping each dot product in its original order.
+vec4 weights4(uint idx) {
+    return vec4(weights[(S3_BASE + idx) / 4u]);
+}
 
 float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
 float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
@@ -61,13 +62,7 @@ float gelu(float x) { return 0.5 * x * (1.0 + approx_erf(x * 0.7071067811865476)
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    uint tid = gl_LocalInvocationID.x;
     uint sg_lane = gl_SubgroupInvocationID;
-
-    for (uint idx = tid; idx < S3_COUNT; idx += WG_SIZE) {
-        tg_s3[idx] = weights[S3_BASE + idx];
-    }
-    barrier();
 
     float h_ln[32];
     for (uint c = 0u; c < W; ++c) h_ln[c] = 0.0;
@@ -79,17 +74,20 @@ void main() {
         for (uint c = 0u; c < W; ++c) m[c] = 0.0;
         for (uint e = start; e < end; ++e) {
             uint nb_base = csr_neighbors[e] * W;
-            for (uint c = 0u; c < W; ++c) m[c] += float(v_buf[nb_base + c]);
+            [[unroll]] for (uint c = 0u; c < W; ++c) m[c] += float(v_buf[nb_base + c]);
         }
         for (uint c = 0u; c < W; ++c) m[c] *= inv_deg;
 
-        uint base = i * W;
-        uint cbase = cluster_id[i] * W;
+        uint base = i * (W / 4u);
+        uint cbase = cluster_id[i] * (W / 4u);
         float r[32], r_mean = 0.0;
-        for (uint o = 0u; o < W; ++o) {
-            float acc = (h0_buf[base + o] + coarse_out[cbase + o]) + float(tg_s3[OFF_PROJ_B + o]);
-            for (uint k = 0u; k < W; ++k) acc = fma(m[k], float(tg_s3[OFF_PROJ_W + k * W + o]), acc);
-            r[o] = acc; r_mean += acc;
+        for (uint o = 0u; o < W; o += 4u) {
+            vec4 acc = h0_buf[base + o / 4u] + coarse_out[cbase + o / 4u] + weights4(OFF_PROJ_B + o);
+            [[unroll]] for (uint k = 0u; k < W; ++k) acc = fma(vec4(m[k]), weights4(OFF_PROJ_W + k * W + o), acc);
+            for (uint j = 0u; j < 4u; ++j) {
+                r[o + j] = acc[j];
+                r_mean += acc[j];
+            }
         }
         r_mean *= (1.0 / 32.0);
         float r_var = 0.0;
@@ -99,17 +97,20 @@ void main() {
         for (uint o = 0u; o < W; ++o) r_ln[o] = (r[o] - r_mean) * r_inv_std;
 
         float mid[64];
-        for (uint o = 0u; o < HIDDEN; ++o) {
-            float acc = float(tg_s3[OFF_B3 + o]);
-            for (uint k = 0u; k < W; ++k) acc = fma(r_ln[k], float(tg_s3[OFF_W3 + k * HIDDEN + o]), acc);
-            mid[o] = gelu(acc);
+        for (uint o = 0u; o < HIDDEN; o += 4u) {
+            vec4 acc = weights4(OFF_B3 + o);
+            [[unroll]] for (uint k = 0u; k < W; ++k) acc = fma(vec4(r_ln[k]), weights4(OFF_W3 + k * HIDDEN + o), acc);
+            for (uint j = 0u; j < 4u; ++j) mid[o + j] = gelu(acc[j]);
         }
 
         float h_out[32], h_mean = 0.0;
-        for (uint o = 0u; o < W; ++o) {
-            float acc = r[o] + float(tg_s3[OFF_B4 + o]);
-            for (uint k = 0u; k < HIDDEN; ++k) acc = fma(mid[k], float(tg_s3[OFF_W4 + k * W + o]), acc);
-            h_out[o] = acc; h_mean += acc;
+        for (uint o = 0u; o < W; o += 4u) {
+            vec4 acc = vec4(r[o], r[o + 1u], r[o + 2u], r[o + 3u]) + weights4(OFF_B4 + o);
+            [[unroll]] for (uint k = 0u; k < HIDDEN; ++k) acc = fma(vec4(mid[k]), weights4(OFF_W4 + k * W + o), acc);
+            for (uint j = 0u; j < 4u; ++j) {
+                h_out[o + j] = acc[j];
+                h_mean += acc[j];
+            }
         }
         h_mean *= (1.0 / 32.0);
         float h_var = 0.0;
@@ -118,18 +119,14 @@ void main() {
         for (uint o = 0u; o < W; ++o) h_ln[o] = (h_out[o] - h_mean) * h_inv_std;
 
         float dh[32];
-        for (uint o = 0u; o < W; ++o) {
-            float acc = float(tg_s3[OFF_D1_B + o]);
-            for (uint k = 0u; k < W; ++k) acc = fma(h_ln[k], float(tg_s3[OFF_D1_W + k * W + o]), acc);
-            dh[o] = silu(acc);
+        for (uint o = 0u; o < W; o += 4u) {
+            vec4 acc = weights4(OFF_D1_B + o);
+            [[unroll]] for (uint k = 0u; k < W; ++k) acc = fma(vec4(h_ln[k]), weights4(OFF_D1_W + k * W + o), acc);
+            for (uint j = 0u; j < 4u; ++j) dh[o + j] = silu(acc[j]);
         }
-        vec3 d3 = vec3(float(tg_s3[OFF_D2_B]), float(tg_s3[OFF_D2_B + 1u]), float(tg_s3[OFF_D2_B + 2u]));
-        for (uint k = 0u; k < W; ++k) {
-            float v = dh[k];
-            uint row = OFF_D2_W + k * 4u;
-            d3.x = fma(v, float(tg_s3[row]), d3.x);
-            d3.y = fma(v, float(tg_s3[row + 1u]), d3.y);
-            d3.z = fma(v, float(tg_s3[row + 2u]), d3.z);
+        vec3 d3 = weights4(OFF_D2_B).xyz;
+        [[unroll]] for (uint k = 0u; k < W; ++k) {
+            d3 = fma(vec3(dh[k]), weights4(OFF_D2_W + k * 4u).xyz, d3);
         }
         dir_buf[i] = vec4(safe_tanh(d3.x), safe_tanh(d3.y), safe_tanh(d3.z), 1.0);
     }

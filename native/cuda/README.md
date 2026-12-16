@@ -16,3 +16,31 @@ python3 bench_batched_rl.py ../../weights/tiny_nedo_v3_w32.f16.bin batched_rl_be
 
 Conformance (the shared scene packs vs the goldens) on a Google Colab GPU, from the repo root:
 `conformance/run_cuda_colab.sh --runs 4`.
+
+### Linux toolkit and host compiler
+
+`bench_cuda.py` builds its extension directly, so an editable package install is
+not required when CUDA-enabled PyTorch, NumPy, Ninja and a CUDA toolkit are
+already installed. Select a host compiler supported by that toolkit rather than
+using `--allow-unsupported-compiler`. For example, on Ubuntu with GCC 15 as the
+system default, the RTX 4090 path builds with CUDA 12.6 and GCC 12:
+
+```bash
+cd native/cuda
+CUDA_HOME=/usr/local/cuda CC=gcc-12 CXX=g++-12 MAX_JOBS=2 \
+  python3 bench_cuda.py ../../weights/tiny_nedo_v2_w32.f16.bin \
+  ../../weights/tiny_nedo_v2_w32.f32.bin /tmp/cuda_benchmark.json
+```
+
+Adjust the toolkit and compiler paths for the machine. The benchmark targets
+the detected GPU architecture (`sm_89` on RTX 4090) and reports FP32-reference,
+scalar and WMMA differences before timing.
+
+The single-mesh solver supports both v2 and v3; the command above selects v2.
+Full-step results from the standalone CUDA and Vulkan benchmarks are not directly
+comparable unless their model, mesh topology, collision work and reset behavior
+are matched. Use the shared conformance scene packs for equivalent solver inputs.
+For a controlled neural-inference comparison, use identical weights, fine and
+coarse CSR, pins, gradients and histories; preload inputs and exclude transfers
+and output cloning from both timings. Compare CUDA Graph replay with Vulkan's
+recorded commands, rather than Python eager CUDA launches.

@@ -24,12 +24,14 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define VK_CHECK(x) do { \
     VkResult err__ = (x); \
     if (err__ != VK_SUCCESS) { \
-        std::fprintf(stderr, "Vulkan error %d at %s:%d\n", (int)err__, __FILE__, __LINE__); \
+        std::fprintf(stderr, "Vulkan error %d%s at %s:%d\n", (int)err__, \
+            err__ == VK_ERROR_SURFACE_LOST_KHR ? " (presentation surface lost)" : "", __FILE__, __LINE__); \
         std::exit(1); \
     } \
 } while (0)
@@ -459,10 +461,26 @@ int main(int argc, char** argv) {
     int initialScene = 0;
     int smokeFrames = 0;
     int initialBackend = TINYNEDO_VK_MODE_AUTO;
+    bool syncStep = false;
+    double maxFps = 0.0;
+    std::string benchmarkJson;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--weights" && i + 1 < argc) weightsPath = argv[++i];
+        if ((a == "--max-fps" || a == "--benchmark-json") && i + 1 == argc) {
+            std::fprintf(stderr, "%s requires a value.\n", a.c_str());
+            return 1;
+        }
+        if (a == "--sync-step") syncStep = true;
+        else if (a == "--benchmark-json" && i + 1 < argc) benchmarkJson = argv[++i];
+        else if (a == "--max-fps" && i + 1 < argc) {
+            char* end = nullptr;
+            maxFps = std::strtod(argv[++i], &end);
+            if (*end || end == argv[i] || !std::isfinite(maxFps) || maxFps <= 0.0 || maxFps > 1000.0) {
+                std::fprintf(stderr, "--max-fps requires a number greater than zero and at most 1000.\n");
+                return 1;
+            }
+        } else if (a == "--weights" && i + 1 < argc) weightsPath = argv[++i];
         else if (a == "--spv" && i + 1 < argc) spvDir = argv[++i];
         else if (a == "--scene" && i + 1 < argc) {
             std::string s = argv[++i];
@@ -487,6 +505,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!benchmarkJson.empty() && smokeFrames <= 12) {
+        std::fprintf(stderr, "--benchmark-json requires --smoke-frames greater than 12 (initial frames are excluded).\n");
+        return 1;
+    }
     if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 1; }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     GLFWwindow* window = glfwCreateWindow(1440, 900, "Tiny-NeDO v3 — Vulkan 1.3 Sandbox", nullptr, nullptr);
@@ -552,16 +574,13 @@ int main(int argc, char** argv) {
         if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, nullptr) != VK_SUCCESS) continue;
         std::vector<VkExtensionProperties> exts(extCnt);
         if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, exts.data()) != VK_SUCCESS) continue;
-        bool hasSwapchain = false, hasAtomicFloat = false;
+        bool hasSwapchain = false;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) hasSwapchain = true;
-            if (std::strcmp(e.extensionName, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0) hasAtomicFloat = true;
         }
-        if (!hasSwapchain || !hasAtomicFloat) continue;
+        if (!hasSwapchain) continue;
 
-        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fAtomic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        f12.pNext = &fAtomic;
         VkPhysicalDevice16BitStorageFeatures f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
         f16.pNext = &f12;
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -569,7 +588,7 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         f2.pNext = &f13;
         vkGetPhysicalDeviceFeatures2(pd, &f2);
-        if (!fAtomic.shaderBufferFloat32AtomicAdd || !f16.storageBuffer16BitAccess ||
+        if (!f16.storageBuffer16BitAccess ||
             !f12.shaderFloat16 || !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope ||
             !f13.synchronization2) {
             continue;
@@ -590,7 +609,7 @@ int main(int argc, char** argv) {
         }
     }
     if (phys == VK_NULL_HANDLE) {
-        std::fprintf(stderr, "No suitable Vulkan 1.3 GPU found (requires FP16, memory model, swapchain, and VK_EXT_shader_atomic_float).\n");
+        std::fprintf(stderr, "No suitable Vulkan 1.3 GPU found (requires FP16, device-scope memory model, swapchain and synchronization2).\n");
         return 1;
     }
 
@@ -604,18 +623,14 @@ int main(int argc, char** argv) {
     bool canCoopMat = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
     bool canCoopMat2 = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT2) != 0;
 
-    std::vector<const char*> devExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME};
+    std::vector<const char*> devExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     if (canCoopMat) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (canCoopMat2) devExts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
-
-    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT featAtomicFloat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
-    featAtomicFloat.shaderBufferFloat32AtomicAdd = VK_TRUE;
 
     VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     feat12.shaderFloat16 = VK_TRUE;
     feat12.vulkanMemoryModel = VK_TRUE;
     feat12.vulkanMemoryModelDeviceScope = VK_TRUE;
-    feat12.pNext = &featAtomicFloat;
 
     VkPhysicalDevice16BitStorageFeatures feat16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     feat16.storageBuffer16BitAccess = VK_TRUE;
@@ -729,24 +744,34 @@ int main(int argc, char** argv) {
     };
 
     auto createSwapchain = [&](bool wantVsync) {
-        vkDeviceWaitIdle(device);
+        VK_CHECK(vkDeviceWaitIdle(device));
         destroySwapchainResources();
 
         VkSurfaceCapabilitiesKHR caps;
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps);
+        VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps));
         uint32_t fmtCount = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, nullptr);
+        VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, nullptr));
         std::vector<VkSurfaceFormatKHR> fmts(fmtCount);
-        vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, fmts.data());
+        if (fmtCount) VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, fmts.data()));
+        fmts.resize(fmtCount);
+        if (fmts.empty()) {
+            std::fprintf(stderr, "No Vulkan surface formats available for %s.\n", devProps.deviceName);
+            std::exit(1);
+        }
         VkSurfaceFormatKHR chosen = fmts[0];
         for (auto f : fmts)
             if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { chosen = f; break; }
         swapFmt = chosen.format;
 
         uint32_t pmCount = 0;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, nullptr);
+        VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, nullptr));
         std::vector<VkPresentModeKHR> pms(pmCount);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, pms.data());
+        if (pmCount) VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, pms.data()));
+        pms.resize(pmCount);
+        if (pms.empty()) {
+            std::fprintf(stderr, "No Vulkan presentation modes available for %s.\n", devProps.deviceName);
+            std::exit(1);
+        }
         VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
         if (!wantVsync) {
             for (auto m : pms) if (m == VK_PRESENT_MODE_IMMEDIATE_KHR) { presentMode = m; break; }
@@ -1526,17 +1551,27 @@ int main(int argc, char** argv) {
     auto lastClock = std::chrono::steady_clock::now();
     int frameCounter = 0;
     int titleMode = TINYNEDO_VK_MODE_COUNT;
+    bool simTimingPending = false;
+    std::vector<double> benchmarkFrames, benchmarkEnqueue, benchmarkSim;
+    auto updateSimTiming = [&](double simMs) {
+        st.gpuSimMsSmooth = (st.gpuSimMsSmooth == 0.0) ? simMs : (st.gpuSimMsSmooth * 0.90 + simMs * 0.10);
+    };
 
     while (!glfwWindowShouldClose(window)) {
+        auto frameStart = std::chrono::steady_clock::now();
+        double stepCallMs = 0.0;
+        bool stepped = false;
         glfwPollEvents();
         if (smokeFrames > 0 && frameCounter >= smokeFrames) break;
 
         if (st.pendingSceneIdx >= 0) {
             loadScene(st.pendingSceneIdx);
+            simTimingPending = false;
             st.pendingSceneIdx = -1;
         }
         if (st.resetRequested) {
             loadScene(st.sceneIdx);
+            simTimingPending = false;
             st.resetRequested = false;
         }
         if (st.pendingVsyncToggle || st.fbResized) {
@@ -1556,6 +1591,10 @@ int main(int argc, char** argv) {
 
         // Wait for previous graphics frame BEFORE stepping physics so compute never races graphics
         VK_CHECK(vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX));
+        if (simTimingPending) {
+            updateSimTiming(tinynedo_vulkan_wait_step(solver));
+            simTimingPending = false;
+        }
 
         // Identical fresh state per backend.
         if (st.benchRequested) {
@@ -1653,8 +1692,15 @@ int main(int argc, char** argv) {
             }
 
             auto sp = buildStepParams(st.backendMode);
-            double simMs = tinynedo_vulkan_step(solver, &sp, nullptr);
-            st.gpuSimMsSmooth = (st.gpuSimMsSmooth == 0.0) ? simMs : (st.gpuSimMsSmooth * 0.90 + simMs * 0.10);
+            auto stepStart = std::chrono::steady_clock::now();
+            if (syncStep) {
+                updateSimTiming(tinynedo_vulkan_step(solver, &sp, nullptr));
+            } else {
+                tinynedo_vulkan_step_async(solver, &sp);
+                simTimingPending = true;
+            }
+            stepCallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stepStart).count();
+            stepped = true;
 #ifdef __linux__
             double tNow = glfwGetTime();
             if (tNow - st.lastFreqPoll >= 0.25) {
@@ -2045,10 +2091,26 @@ int main(int argc, char** argv) {
         pi.pSwapchains = &swapchain;
         pi.pImageIndices = &imgIdx;
         VkResult pres = vkQueuePresentKHR(queue, &pi);
+        if (pres != VK_SUCCESS && pres != VK_ERROR_OUT_OF_DATE_KHR && pres != VK_SUBOPTIMAL_KHR) {
+            VK_CHECK(pres);
+        }
         if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || st.fbResized) {
             st.fbResized = false;
             createSwapchain(st.vsync);
             syncRenderDoneSemaphores();
+        }
+        if (!benchmarkJson.empty()) {
+            // Measure completed frame latency, excluding the optional thermal FPS cap.
+            VK_CHECK(vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX));
+            double simMs = tinynedo_vulkan_wait_step(solver);
+            if (simTimingPending) updateSimTiming(simMs);
+            simTimingPending = false;
+            if (frameCounter >= 12 && stepped) {
+                benchmarkFrames.push_back(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - frameStart).count());
+                benchmarkEnqueue.push_back(stepCallMs);
+                benchmarkSim.push_back(simMs);
+            }
         }
 
         // Frame timing
@@ -2060,6 +2122,48 @@ int main(int argc, char** argv) {
             st.fpsSmooth = 1000.0 / std::max(st.frameMsSmooth, 0.1);
         }
         frameCounter++;
+        if (maxFps > 0.0) {
+            auto deadline = frameStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(1.0 / maxFps));
+            std::this_thread::sleep_until(deadline);
+        }
+    }
+    int exitStatus = 0;
+    if (!benchmarkJson.empty()) {
+        if (benchmarkFrames.empty()) {
+            std::fprintf(stderr, "No completed simulation frames were benchmarked.\n");
+            exitStatus = 1;
+        } else {
+            auto med = [](std::vector<double> values) {
+                std::sort(values.begin(), values.end());
+                return values[values.size() / 2];
+            };
+            double frameMs = med(benchmarkFrames), callMs = med(benchmarkEnqueue), gpuMs = med(benchmarkSim);
+            int mode = st.backendMode == TINYNEDO_VK_MODE_AUTO ?
+                tinynedo_vulkan_preferred_mode(solver) : st.backendMode;
+            TinyNedoVulkanMemoryInfo memory{};
+            tinynedo_vulkan_memory_info(solver, &memory);
+            const char* datInit = std::getenv("TINYNEDO_VK_DAT_INIT");
+            std::ofstream json(benchmarkJson);
+            json << "{\n  \"scene\": \"" << kScenes[st.sceneIdx].id << "\", \"async\": " << (syncStep ? "false" : "true")
+                 << ",\n  \"device\": \"" << tinynedo_vulkan_device_name(solver)
+                 << "\", \"backend\": \"" << tinynedo_vulkan_mode_name(mode) << "\""
+                 << ",\n  \"vertices\": " << scene.N << ", \"substeps\": " << st.substeps << ", \"iterations\": " << st.iterations
+                 << ", \"max_fps\": " << maxFps << ", \"vsync\": " << (st.vsync ? "true" : "false")
+                 << ",\n  \"mapped_storage_bytes\": " << memory.mapped_storage_bytes
+                 << ", \"dat_init\": \"" << (datInit ? datInit : "separate")
+                 << "\", \"update_vertices\": " << tinynedo_vulkan_update_vertices(solver)
+                 << ", \"samples\": " << benchmarkFrames.size()
+                 << ",\n  \"frame_wall_ms\": " << frameMs << ", \"step_call_ms\": " << callMs
+                 << ", \"sim_gpu_ms\": " << gpuMs << "\n}\n";
+            json.flush();
+            if (!json.good()) {
+                std::fprintf(stderr, "Cannot write benchmark JSON: %s\n", benchmarkJson.c_str());
+                exitStatus = 1;
+            }
+            std::printf("RENDER %s %s frame=%.6fms step-call=%.6fms sim-gpu=%.6fms\n",
+                kScenes[st.sceneIdx].id, syncStep ? "sync" : "async", frameMs, callMs, gpuMs);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2117,5 +2221,5 @@ int main(int argc, char** argv) {
     vkDestroyInstance(instance, nullptr);
     glfwDestroyWindow(window);
     glfwTerminate();
-    return 0;
+    return exitStatus;
 }

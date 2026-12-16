@@ -26,7 +26,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint _pad0;
+    uint centralized;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf  { float16_t weights[]; };
@@ -39,11 +39,6 @@ layout(set = 0, binding = 6, std430) writeonly buffer H0Buf      { float h0_buf[
 layout(set = 0, binding = 7, std430) writeonly buffer VBuf       { float16_t v_buf[]; };
 
 shared float16_t tg_w1_pad[16 * 32]; // 1,024 B (9 rows real + 7 rows zero)
-shared float16_t tg_b1[32];
-shared float16_t tg_w2[32 * 32];     // 2,048 B
-shared float16_t tg_b2[32];
-shared float16_t tg_gamma1[32];
-shared float16_t tg_beta1[32];
 shared float tg_rms;
 shared vec3 tg_inv_scale;
 
@@ -64,31 +59,26 @@ void main() {
     for (uint idx = tid; idx < 512u; idx += WG_SIZE) {
         tg_w1_pad[idx] = (idx < 288u) ? weights[OFF_W1 + idx] : float16_t(0.0);
     }
-    for (uint idx = tid; idx < 1024u; idx += WG_SIZE) {
-        tg_w2[idx] = weights[OFF_W2 + idx];
-    }
-    if (tid < 32u) {
-        tg_b1[tid] = weights[OFF_B1 + tid];
-        tg_b2[tid] = weights[OFF_B2 + tid];
-        tg_gamma1[tid] = weights[OFF_GAMMA1 + tid];
-        tg_beta1[tid] = weights[OFF_BETA1 + tid];
-    }
     if (tid == 0u) {
-        float g_peak = 0.0, total_free = 0.0;
-        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
-            vec4 st = reduce_stats[p];
-            g_peak = max(g_peak, st.x);
-            total_free += st.z;
+        if (u.centralized != 0u) {
+            tg_rms = reduce_stats[u.num_reduce_parts].x;
+        } else {
+            float g_peak = 0.0, total_free = 0.0;
+            for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+                vec4 st = reduce_stats[p];
+                g_peak = max(g_peak, st.x);
+                total_free += st.z;
+            }
+            float inv_gp = (g_peak > 0.0) ? (1.0 / g_peak) : 1.0;
+            float sq_sum = 0.0;
+            for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+                vec4 st = reduce_stats[p];
+                float r = st.x * inv_gp;
+                sq_sum += st.y * (r * r);
+            }
+            float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
+            tg_rms = max(g_peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
         }
-        float inv_gp = (g_peak > 0.0) ? (1.0 / g_peak) : 1.0;
-        float sq_sum = 0.0;
-        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
-            vec4 st = reduce_stats[p];
-            float r = st.x * inv_gp;
-            sq_sum += st.y * (r * r);
-        }
-        float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
-        tg_rms = max(g_peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
         tg_inv_scale = 1.0 / max(exp(log_scale[0].xyz), vec3(TINY_F32));
     }
     barrier();
@@ -126,40 +116,36 @@ void main() {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 
-    // MMA #1: f[8x16] * W1_pad[16x32] -> s_out[sg][8x32]
+    // MMA #1 + fused B1 + SiLU: silu(f[8x16] * W1_pad[16x32] + B1) -> s_in[sg][8x32]
     coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> A1;
     coopMatLoad(A1, s_in[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
     for (uint nb = 0u; nb < 2u; ++nb) {
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> bias1;
+        coopMatLoad(bias1, weights, OFF_B1 + nb * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc =
-            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(bias1);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B1;
         coopMatLoad(B1, tg_w1_pad, nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
         acc = coopMatMulAdd(A1, B1, acc);
-        coopMatStore(acc, s_out[sg], nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        for (int i = 0; i < acc.length(); ++i) acc[i] = silu(acc[i]);
+        coopMatStore(coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(acc),
+                     s_in[sg], nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
     }
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 
-    // SiLU + write h1[8x32] to s_in[sg] (coalesced 16-lane SLM access)
-    float b1_lo = float(tg_b1[lane]), b1_hi = float(tg_b1[16u + lane]);
-    for (uint vv = 0u; vv < 8u; ++vv) {
-        uint row = vv * 32u;
-        s_in[sg][row + lane]       = float16_t(silu(s_out[sg][row + lane]       + b1_lo));
-        s_in[sg][row + 16u + lane] = float16_t(silu(s_out[sg][row + 16u + lane] + b1_hi));
-    }
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-
-    // MMA #2: h1[8x32] * W2[32x32] -> s_out[sg][8x32]
+    // MMA #2 + fused B2: h1[8x32] * W2[32x32] + B2 -> s_out[sg][8x32]
     coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> A2_0, A2_1;
     coopMatLoad(A2_0, s_in[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(A2_1, s_in[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
     for (uint nb = 0u; nb < 2u; ++nb) {
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> bias2;
+        coopMatLoad(bias2, weights, OFF_B2 + nb * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc =
-            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(bias2);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B2_0, B2_1;
-        coopMatLoad(B2_0, tg_w2, nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(B2_1, tg_w2, 16u * 32u + nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B2_0, weights, OFF_W2 + nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B2_1, weights, OFF_W2 + 16u * 32u + nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
         acc = coopMatMulAdd(A2_0, B2_0, acc);
         acc = coopMatMulAdd(A2_1, B2_1, acc);
         coopMatStore(acc, s_out[sg], nb * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
@@ -168,13 +154,12 @@ void main() {
     subgroupBarrier();
 
     // LayerNorm + 100% coalesced 64-byte writes to h0_buf and v_buf
-    float b2_lo = float(tg_b2[lane]),     b2_hi = float(tg_b2[16u + lane]);
-    float g1_lo = float(tg_gamma1[lane]), g1_hi = float(tg_gamma1[16u + lane]);
-    float be_lo = float(tg_beta1[lane]),  be_hi = float(tg_beta1[16u + lane]);
+    float g1_lo = float(weights[OFF_GAMMA1 + lane]), g1_hi = float(weights[OFF_GAMMA1 + 16u + lane]);
+    float be_lo = float(weights[OFF_BETA1 + lane]),  be_hi = float(weights[OFF_BETA1 + 16u + lane]);
     for (uint vv = 0u; vv < n_valid; ++vv) {
         uint row = vv * 32u;
-        float h_lo = s_out[sg][row + lane]       + b2_lo;
-        float h_hi = s_out[sg][row + 16u + lane] + b2_hi;
+        float h_lo = s_out[sg][row + lane];
+        float h_hi = s_out[sg][row + 16u + lane];
         float mean = subgroupAdd(h_lo + h_hi) * (1.0 / 32.0);
         float d_lo = h_lo - mean;
         float d_hi = h_hi - mean;

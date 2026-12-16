@@ -42,6 +42,18 @@ foreach(SHADER IN LISTS SHADERS)
     )
     list(APPEND SPVS "${SPV}")
 endforeach()
+foreach(STAGE coopmat coopmat32)
+    set(SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nedo_update_${STAGE}.comp")
+    set(SPV "${SPV_DIR}/nedo_update_${STAGE}_64.spv")
+    add_custom_command(OUTPUT "${SPV}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPV_DIR}"
+        COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -DUPDATE_VERTS=64 "${SHADER}" -o "${SPV}"
+        COMMAND "${SPIRV_VAL}" --target-env vulkan1.3 "${SPV}"
+        DEPENDS "${SHADER}"
+        VERBATIM
+    )
+    list(APPEND SPVS "${SPV}")
+endforeach()
 set(COOPMAT2_PROBE "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/coopmat2_probe.comp")
 file(WRITE "${COOPMAT2_PROBE}"
     "#version 450\n#extension GL_NV_cooperative_matrix2 : require\nlayout(local_size_x=1) in;\nvoid main() {}\n")
@@ -65,6 +77,15 @@ if(COOPMAT2_RESULT EQUAL 0)
         )
         list(APPEND SPVS "${SPV}")
     endforeach()
+    set(SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nedo_update_coopmat32.comp")
+    set(SPV "${SPV_DIR}/nedo_update_coopmat2_64.spv")
+    add_custom_command(OUTPUT "${SPV}"
+        COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -DCOOPMAT2=1 -DUPDATE_VERTS=64 "${SHADER}" -o "${SPV}"
+        COMMAND "${SPIRV_VAL}" --target-env vulkan1.3 "${SPV}"
+        DEPENDS "${SHADER}"
+        VERBATIM
+    )
+    list(APPEND SPVS "${SPV}")
 else()
     message(STATUS "CoopMat2 shaders disabled: glslangValidator lacks GL_NV_cooperative_matrix2 support")
 endif()
@@ -87,7 +108,8 @@ target_compile_features(tinynedo_imgui PUBLIC cxx_std_17)
 target_include_directories(tinynedo_imgui PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends" "${VK_INC}")
 target_link_libraries(tinynedo_imgui PUBLIC glfw Vulkan::Vulkan)
 
-foreach(APP bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
+set(TINYNEDO_APPS bench_vulkan bench_scenes_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
+foreach(APP IN LISTS TINYNEDO_APPS)
     add_executable(${APP} "${APP}.cpp")
     target_link_libraries(${APP} PRIVATE tinynedo_vulkan)
     add_dependencies(${APP} tinynedo_shaders)
@@ -99,19 +121,19 @@ endforeach()
 target_link_libraries(demo_vulkan PRIVATE tinynedo_imgui)
 
 if(MSVC)
-    foreach(TARGET tinynedo_vulkan tinynedo_imgui bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
+    foreach(TARGET tinynedo_vulkan tinynedo_imgui ${TINYNEDO_APPS})
         target_compile_definitions(${TARGET} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
         target_compile_options(${TARGET} PRIVATE /utf-8 /permissive-)
     endforeach()
 else()
-    foreach(TARGET tinynedo_vulkan bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
+    foreach(TARGET tinynedo_vulkan ${TINYNEDO_APPS})
         target_compile_options(${TARGET} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
     endforeach()
 endif()
 
 get_filename_component(DEFAULT_WEIGHTS "${CMAKE_CURRENT_SOURCE_DIR}/../../weights/tiny_nedo_v3_w32.f16.bin" ABSOLUTE)
 set(TINYNEDO_WEIGHTS "${DEFAULT_WEIGHTS}" CACHE FILEPATH "Tiny-NeDO FP16 weights")
-foreach(APP bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
+foreach(APP IN LISTS TINYNEDO_APPS)
     target_compile_definitions(${APP} PRIVATE
         TINYNEDO_DEFAULT_WEIGHTS="${TINYNEDO_WEIGHTS}"
         TINYNEDO_DEFAULT_SPV_DIR="${SPV_DIR}"
@@ -125,8 +147,16 @@ foreach(APP bench_vulkan test_parity_vulkan)
 endforeach()
 if(BUILD_TESTING)
     add_test(NAME parity COMMAND test_parity_vulkan)
+    add_test(NAME storage_device COMMAND test_parity_vulkan
+        "${TINYNEDO_WEIGHTS}" "${SPV_DIR}" -1 --storage-only)
+    set_tests_properties(storage_device PROPERTIES
+        ENVIRONMENT "TINYNEDO_VK_MEMORY=device"
+        TIMEOUT 60
+        RUN_SERIAL TRUE
+    )
     set_tests_properties(parity PROPERTIES
         TIMEOUT 300
+        RUN_SERIAL TRUE
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
     )
 endif()

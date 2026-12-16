@@ -14,8 +14,9 @@ FSHADERS := $(wildcard shaders/*.frag)
 SPVS     := $(patsubst shaders/%.comp,build/%.spv,$(SHADERS)) \
             $(patsubst shaders/%.vert,build/%.vert.spv,$(VSHADERS)) \
             $(patsubst shaders/%.frag,build/%.frag.spv,$(FSHADERS))
+SPVS += build/nedo_update_coopmat_64.spv build/nedo_update_coopmat32_64.spv
 ifeq ($(COOPMAT2),1)
-SPVS += build/nedo_encode_coopmat2.spv build/nedo_update_coopmat2.spv
+SPVS += build/nedo_encode_coopmat2.spv build/nedo_update_coopmat2.spv build/nedo_update_coopmat2_64.spv
 endif
 
 IMGUI_OBJS := build/imgui_imgui.o \
@@ -25,7 +26,7 @@ IMGUI_OBJS := build/imgui_imgui.o \
               build/imgui_imgui_impl_glfw.o \
               build/imgui_imgui_impl_vulkan.o
 
-all: build/bench_vulkan build/demo_vulkan build/test_parity_vulkan build/conformance_vulkan
+all: build/bench_vulkan build/bench_scenes_vulkan build/demo_vulkan build/test_parity_vulkan build/conformance_vulkan
 
 build:
 	mkdir -p build
@@ -36,6 +37,14 @@ build/%.spv: shaders/%.comp | build
 
 build/%_coopmat2.spv: shaders/%_coopmat32.comp | build
 	glslangValidator -V --target-env vulkan1.3 -DCOOPMAT2=1 $< -o $@
+	spirv-val --target-env vulkan1.3 $@
+
+build/nedo_update_%_64.spv: shaders/nedo_update_%.comp | build
+	glslangValidator -V --target-env vulkan1.3 -DUPDATE_VERTS=64 $< -o $@
+	spirv-val --target-env vulkan1.3 $@
+
+build/nedo_update_coopmat2_64.spv: shaders/nedo_update_coopmat32.comp | build
+	glslangValidator -V --target-env vulkan1.3 -DCOOPMAT2=1 -DUPDATE_VERTS=64 $< -o $@
 	spirv-val --target-env vulkan1.3 $@
 
 build/%.vert.spv: shaders/%.vert | build
@@ -62,6 +71,9 @@ build/imgui_imgui_impl_vulkan.o: $(IMGUI_DIR)/backends/imgui_impl_vulkan.cpp | b
 build/bench_vulkan: $(SPVS) src/tinynedo_vulkan.cpp bench_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_app_paths.h
 	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp bench_vulkan.cpp -o $@ $(LDFLAGS)
 
+build/bench_scenes_vulkan: $(SPVS) src/tinynedo_vulkan.cpp bench_scenes_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h include/tinynedo_app_paths.h
+	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp bench_scenes_vulkan.cpp -o $@ $(LDFLAGS)
+
 build/test_parity_vulkan: $(SPVS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h include/tinynedo_app_paths.h
 	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp -o $@ $(LDFLAGS)
 
@@ -76,6 +88,7 @@ run: build/bench_vulkan
 
 test: build/test_parity_vulkan
 	./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build
+	TINYNEDO_VK_MEMORY=device ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build -1 --storage-only
 
 # Cross-backend conformance results (scene packs come from `node conformance/pack_scenes.mjs`).
 conformance: build/conformance_vulkan
