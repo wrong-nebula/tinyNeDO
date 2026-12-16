@@ -52,6 +52,11 @@ an hour. With a local NVIDIA GPU, PyTorch and nvcc,
 run `python conformance/run_cuda.py conformance/out/packs conformance/out/results` instead.
 CUDA is not on CI: GitHub's hosted runners have no NVIDIA GPU.
 
+Unity runs the scene packs in the Unity editor on a real GPU, by hand
+([how](../integrations/unity/README.md#conformance)): `unity-f32` and `unity-f32_w16`. Before the GPU
+tests it rebuilds every scene's mesh with the C# port of `mesh.js` and checks that every array is
+bit-identical to the pack's. Unity is not on CI: it needs a licence and a GPU.
+
 ## What is covered
 
 | Backend variant | What runs | Weights | Activations |
@@ -67,6 +72,8 @@ CUDA is not on CI: GitHub's hosted runners have no NVIDIA GPU.
 | `metal-mma` (macOS) | native Metal, `simdgroup_matrix` path | FP16 | FP16 inputs |
 | `cuda-scalar` (Colab) | native CUDA, scalar path, built with `--use_fast_math` | FP16 | FP32 |
 | `cuda-wmma` (Colab) | native CUDA, Tensor Core `wmma` path | FP16 | FP16 inputs |
+| `unity-f32` (Unity) | [`integrations/unity`](../integrations/unity/README.md): `engine.js` and its WGSL ported to C# and HLSL compute | FP32 | FP32 |
+| `unity-f32_w16` (Unity) | same, FP16 weights widened to FP32 | FP16 | FP32 |
 
 Scenes ([`scenes.mjs`](scenes.mjs)), all on the v3 3-level V-cycle:
 
@@ -127,16 +134,17 @@ worst value measured across all variants and scenes, on four platforms: Mesa lav
 25.2.8 in Docker on Apple M1 (`LP_NUM_THREADS=1`), Mesa lavapipe 26.2.4 on the x86 GitHub
 runners, an Apple M1 GPU (WebGPU on Metal and native Metal), and an NVIDIA
 Tesla T4 on Google Colab (native CUDA 13.0, driver 580.82). Lookups go
-default < scene < hardware < variant.
+default < scene < hardware < variant. Unity on an NVIDIA RTX 4090 (Direct3D 12, Unity 6000.7) was
+measured later, against the same limits; its columns did not set them.
 
 **Kernel tests.** Variants fall into two precision classes. FP32 activations:
 
-| Check | Limit | lavapipe | Apple M1 WebGPU | Apple M1 Metal scalar | T4 `cuda-scalar` |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `forward` | `3e-5` (`cuda-scalar`: `1e-4`) | `2.6e-6` | `8.1e-6` | `6.9e-6` | `2.8e-5` |
-| `forward.small` | `1.5e-4` | `4.7e-6` | `4.8e-5` | `5.1e-5` | `3.2e-5` |
-| `*.log_scale` | `1e-4` | `4.8e-6` | `1.6e-5` | `1.7e-5` | `1.5e-5` |
-| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1.5e-6` | `1.5e-6` | `1.5e-6` |
+| Check | Limit | lavapipe | Apple M1 WebGPU | Apple M1 Metal scalar | T4 `cuda-scalar` | RTX 4090 Unity |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `forward` | `3e-5` (`cuda-scalar`: `1e-4`) | `2.6e-6` | `8.1e-6` | `6.9e-6` | `2.8e-5` | `5.6e-6` |
+| `forward.small` | `1.5e-4` | `4.7e-6` | `4.8e-5` | `5.1e-5` | `3.2e-5` | `6.0e-5` |
+| `*.log_scale` | `1e-4` | `4.8e-6` | `1.6e-5` | `1.7e-5` | `1.5e-5` | `2.0e-5` |
+| `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1.5e-6` | `1.5e-6` | `1.5e-6` | `1.6e-6` |
 
 `cuda-scalar` keeps FP32 activations, but `native/cuda` is built with `--use_fast_math`
 (approximate `exp`, `erf` and division), so its `forward` is about four times further from the
@@ -161,18 +169,18 @@ compiler and the CPU. Real GPUs round differently from lavapipe (fused multiply-
 on Metal and CUDA), so their results spread further from the goldens; those devices get the
 `hardware` limits.
 
-| Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 | Tesla T4 (CUDA) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.085` mm | `0.5` mm | `0.179` mm | `0.175` mm |
-| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0016` mm | `0.5` mm | `0.239` mm | `0.107` mm (sphere) |
-| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.163` mm | skipped |
-| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00006` mm | `0.05` mm | `0.011` mm | skipped |
-| `late.centroid` | `40` mm | `9.9` / `24.2` mm | `40` mm | `12.8` mm | `10.4` mm |
-| `late.extent` | `80` mm | `22.7` / `73.9` mm | `100` mm | `47.6` mm | `45.7` mm |
-| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0016` | `0.004` | `0.00086` | `0.0006` |
-| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.045` | `0.05` | `0.045` | skipped |
-| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.081` / `1.401` | same | `1.078` / `1.406` | `1.08` / skipped |
-| `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` | `0` |
+| Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 | Tesla T4 (CUDA) | RTX 4090 (Unity) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.084` / `0.085` mm | `0.5` mm | `0.179` mm | `0.175` mm | `0.150` mm |
+| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0011` / `0.0016` mm | `0.5` mm | `0.239` mm | `0.107` mm (sphere) | `0.126` mm |
+| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.163` mm | skipped | `0.097` mm |
+| `frame1`, `jelly_tet` | `0.005` mm | `0.00006` / `0.00006` mm | `0.05` mm | `0.011` mm | skipped | `0.0051` mm |
+| `late.centroid` | `40` mm | `9.9` / `24.2` mm | `40` mm | `12.8` mm | `10.4` mm | `13.3` mm |
+| `late.extent` | `80` mm | `22.7` / `73.9` mm | `100` mm | `47.6` mm | `45.7` mm | `40.5` mm |
+| `late.mean_strain`, cloth | `0.004` | `0.00094` / `0.0016` | `0.004` | `0.00086` | `0.0006` | `0.0013` |
+| `late.mean_strain`, `jelly_tet` | `0.05` | `0.027` / `0.045` | `0.05` | `0.045` | skipped | `0.037` |
+| `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.081` / `1.401` | same | `1.078` / `1.406` | `1.08` / skipped | `1.07` / `1.35` |
+| `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` | `0` | `0` |
 
 CUDA, like Metal, has no self-contact, so it runs the trajectories of `cloth_hang`,
 `cloth_sphere` and `cloth_pin_drag` only (the "skipped" cells; their kernel tests run).
@@ -213,7 +221,8 @@ Within one variant, runs are bit-reproducible. The gradient is summed in fixed p
 the self-contact broadphase finds the same pairs whatever the thread schedule
 ([`DETERMINISTIC_SCATTER.md`](DETERMINISTIC_SCATTER.md)). Multi-threaded lavapipe gives the
 same bits as one thread, and repeated runs on an Apple M1 give the same bits too, as does
-GitHub's macOS runner (a virtual M1): its 36 outputs equal those of a local M1. Before
+GitHub's macOS runner (a virtual M1): its 36 outputs equal those of a local M1. Two Unity runs on an
+NVIDIA RTX 4090 (Direct3D 12) give the same bits as well (`compare.mjs --rerun`). Before
 that change, the gradient was summed with float atomics, and running the same backend twice
 on multi-threaded lavapipe gave positions that differed by up to `116` mm by frame 30.
 
@@ -311,6 +320,10 @@ candidates for the single-source shader work. Neither side is "fixed" here:
   their own forward-pass limits.
 - **Self-contact.** The native Metal backend has no VT or EE self-contact. It runs the kernel
   tests of every scene and the trajectories of the scenes that do not depend on self-contact.
+- **Broadphase visit cap (Unity).** A broadphase query in the Unity port stops after 32,768 records
+  and holds its vertex, where `engine.js` checks every record of every bucket it visits. It keeps a
+  mesh that has blown up from running long enough for Windows to reset the GPU. The scenes give the
+  same bits with and without it.
 - **Defaults.** Pinch radius (`0.085` vs `0.12`), wind lift (`0.35` vs caller-supplied) and the
   disabled pull vertex (`0` vs `0xFFFFFFFF`) differ. The suite passes every parameter
   explicitly, so these do not affect results here, but they do affect applications.
@@ -376,6 +389,6 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   (`run_cuda_colab.sh`), and its limits were measured on a Tesla T4 (sm_75) only. The batched
   RL engine (`tiny_nedo_batched_cuda.cu`) is not covered by the conformance suite: it is a
   cloth-folding environment with its own energy terms, grippers and rewards.
-- **Unity, Godot and Unreal.**
+- **Godot and Unreal**, and Unity on CI (Unity runs by hand, on a GPU).
 - **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
   any real GPU.

@@ -194,6 +194,8 @@ jobs:
           assert Path("weights/tiny_nedo_v2_w32.f32.bin").stat().st_size == 11272 * 4
           assert Path("weights/tiny_nedo_v3_w32.f16.bin").stat().st_size == 13384 * 2
           assert Path("weights/tiny_nedo_v3_w32.f32.bin").stat().st_size == 13384 * 4
+          # The Unity package ships a copy, as a .bytes TextAsset.
+          assert Path("integrations/unity/Runtime/Weights/tiny_nedo_v3_w32.f16.bytes").read_bytes() == Path("weights/tiny_nedo_v3_w32.f16.bin").read_bytes()
           m = json.loads(Path("weights/tiny_nedo_v3_w32.manifest.json").read_text())
           assert m["total_elements"] == 13384
           p = json.loads(Path("weights/ppo_fold_policy.json").read_text())

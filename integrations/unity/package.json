@@ -1,9 +1,16 @@
 {
   "name": "com.wrongnebula.tinynedo",
-  "version": "0.2.0",
-  "displayName": "tinyNeDO WebGPU/Compute Neural Physics",
-  "unity": "2022.3",
-  "description": "60+ FPS learned neural cloth & soft-body optimizer (22.5 KB FP16 SRAM, 2-level V-cycle, capsules, bone pins, wind, anisotropy) for Unity ComputeShaders (DX12 / Metal / Vulkan).",
+  "version": "0.3.0",
+  "displayName": "tinyNeDO Neural Cloth",
+  "unity": "6000.0",
+  "description": "The tinyNeDO v3 cloth solver (engine.js) as Unity compute shaders, checked against the WebGPU goldens by the conformance suite. TinyNedoCloth simulates a mesh with pins, sphere, box and capsule colliders, wind and self-contact, and writes its vertex buffer on the GPU with no readback.",
   "license": "Apache-2.0",
-  "keywords": ["physics", "cloth", "soft-body", "compute-shader", "neural-physics", "nedo"]
+  "keywords": [
+    "physics",
+    "cloth",
+    "soft-body",
+    "compute-shader",
+    "neural-physics",
+    "nedo"
+  ]
 }
