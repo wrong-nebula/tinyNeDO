@@ -105,9 +105,10 @@ def upgrade_pool_graph_to_v3(pool: v2.BatchedSimPool, nz_or_layers: int = 1):
         sids = []
         for l in range(n_layers):
             off = l * snx * sny
-            for cj in range(cny):
-                for ci in range(cnx):
-                    sids.append(off + (cj // 4) * snx + (ci // 4))
+            # Match make_cloth_topology: layer, x, then y (fastest).
+            for ci in range(cnx):
+                for cj in range(cny):
+                    sids.append(off + (ci // 4) * sny + (cj // 4))
         super_id = torch.tensor(sids, dtype=torch.long, device=device)
         num_supers = snx * sny * n_layers
     else:
@@ -115,10 +116,11 @@ def upgrade_pool_graph_to_v3(pool: v2.BatchedSimPool, nz_or_layers: int = 1):
         cnx, cny, cnz = (nx + 1) // 2, (ny + 1) // 2, (nz + 1) // 2
         snx, sny, snz = (cnx + 1) // 2, (cny + 1) // 2, (cnz + 1) // 2
         sids = []
-        for ck in range(cnz):
+        # make_tet_topology flattens (x, y, z) with z varying fastest.
+        for ci in range(cnx):
             for cj in range(cny):
-                for ci in range(cnx):
-                    sids.append((ck // 2) * sny * snx + (cj // 2) * snx + (ci // 2))
+                for ck in range(cnz):
+                    sids.append((ci // 2) * sny * snz + (cj // 2) * snz + (ck // 2))
         super_id = torch.tensor(sids, dtype=torch.long, device=device)
         num_supers = snx * sny * snz
 
